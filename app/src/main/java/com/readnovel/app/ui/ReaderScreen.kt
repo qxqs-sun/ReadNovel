@@ -329,6 +329,9 @@ fun ReaderScreen(
                                 v.onPrev = { vm.onPrev() }
                                 v.onNext = { vm.onNext() }
                                 v.onCenterTap = { menuVisible = !menuVisible }
+                                v.onScrollPage = { page -> vm.onScrolledToPage(page) }
+                                v.onScrollEnd = { vm.onNext() }
+                                v.onBookmarkSwipe = { vm.markBookmarkFromGesture() }
                                 val pg = state.paginated
                                 val geo = geometry
                                 if (pg == null || geo == null) {
@@ -356,6 +359,8 @@ fun ReaderScreen(
                                         autoTurnTotalMs = auto.intervalMs,
                                         batteryPercent = battery.percent,
                                         batteryCharging = battery.charging,
+                                        readingMode = state.settings.readingMode,
+                                        pageTurnStyle = state.settings.pageTurnStyle,
                                     )
                                 }
                             },
@@ -556,7 +561,12 @@ private fun ReaderMenuOverlay(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("点击或滑动翻页 · 中间菜单", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
+                        Text(
+                            if (state.settings.readingMode == "scroll") "上下滚动阅读 · 章首下拉加书签"
+                            else "点击/左右滑动翻页 · 下滑加书签",
+                            color = palette.secondary.copy(alpha = 0.75f),
+                            fontSize = 11.sp,
+                        )
                         Spacer(Modifier.weight(1f))
                         Text("每 ${state.settings.autoTurnIntervalSec.roundToInt()} 秒自动翻页", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
                     }
@@ -764,20 +774,32 @@ private fun TypographySheetContent(
             onCommit = { v -> onUpdate { it.copy(marginHorizontalDp = v.roundToInt().toFloat()) } },
         )
 
-        Text("翻页", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 14.dp, bottom = 8.dp))
+        Text("阅读方式", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 14.dp, bottom = 8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SheetPill("上下滚动", settings.readingMode == "scroll") { onUpdate { it.copy(readingMode = "scroll") } }
+            SheetPill("左右翻页", settings.readingMode == "paged") { onUpdate { it.copy(readingMode = "paged") } }
+        }
+        Text("翻页动画", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 14.dp, bottom = 8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             SheetPill("覆盖", settings.pageTurn != "none") { onUpdate { it.copy(pageTurn = "cover") } }
             SheetPill("无动画", settings.pageTurn == "none") { onUpdate { it.copy(pageTurn = "none") } }
+        }
+        Text("覆盖方向（左右翻页时）", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 14.dp, bottom = 8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SheetPill("旧页滑出", settings.pageTurnStyle != "cover") { onUpdate { it.copy(pageTurnStyle = "slide") } }
+            SheetPill("新页覆盖", settings.pageTurnStyle == "cover") { onUpdate { it.copy(pageTurnStyle = "cover") } }
         }
         SheetSlider(
             label = "自动翻页间隔",
             value = settings.autoTurnIntervalSec.coerceIn(3f, 120f),
             range = 3f..120f,
-            valueText = { "${it.roundToInt()} 秒 / 页" },
+            valueText = { "${it.roundToInt()} 秒" },
             onCommit = { v -> onUpdate { it.copy(autoTurnIntervalSec = v.roundToInt().toFloat()) } },
         )
         Text(
-            "阅读时点击屏幕中央，在菜单里开启“自动翻页”；再次点击屏幕中央即可暂停。",
+            "上下滚动：连续拖动阅读，滚到章末继续上拉可进入下一章，章首下拉可加书签。" +
+                "左右翻页：点击/左右滑动翻页，下滑可加书签；“旧页滑出”为当前页沿阅读方向滑走，“新页覆盖”为下一页从右侧覆上来。" +
+                "自动翻页在两种方式下都可使用（翻页模式下翻一页，滚动模式下向下滚一屏）；点击屏幕中央可暂停。",
             style = MaterialTheme.typography.bodyMedium,
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

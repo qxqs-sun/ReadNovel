@@ -15,11 +15,15 @@ import android.text.TextPaint
 import android.text.TextUtils
 import android.util.AttributeSet
 import android.util.LruCache
+import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.animation.PathInterpolator
+import android.widget.OverScroller
 import androidx.compose.ui.graphics.toArgb
 import com.readnovel.app.core.model.ThemePalette
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class ReaderPageView @JvmOverloads constructor(
@@ -30,6 +34,12 @@ class ReaderPageView @JvmOverloads constructor(
     var onPrev: (() -> Unit)? = null
     var onNext: (() -> Unit)? = null
     var onCenterTap: (() -> Unit)? = null
+    /** Continuous-scroll mode only: the page at the top of the viewport changed due to user scrolling. */
+    var onScrollPage: ((Int) -> Unit)? = null
+    /** Continuous-scroll mode only: the user pulled / flung past the end of the chapter. */
+    var onScrollEnd: (() -> Unit)? = null
+    /** Swipe down in paged mode, or pull down at the top of a chapter in scroll mode. */
+    var onBookmarkSwipe: (() -> Unit)? = null
 
     private var paginated: PaginatedChapter? = null
     private var pageIndex: Int = 0
@@ -37,7 +47,6 @@ class ReaderPageView @JvmOverloads constructor(
     private var style: ReaderStyle = ReaderStyle()
     private var palette: ThemePalette? = null
     private var headerTitle: String = ""
-    private var footerLeft: String = ""
     private var footerRight: String = ""
     private var clockText: String = ""
     private var bookmarked: Boolean = false
@@ -48,8 +57,11 @@ class ReaderPageView @JvmOverloads constructor(
     private var autoTurnTotalMs: Long = 0L
     private var batteryPercent: Int = -1
     private var batteryCharging: Boolean = false
+    private var scrollMode: Boolean = false
+    /** When true (default "旧页滑出"): forward = current page slides out left. When false ("新页覆盖"): next page slides in from the right on top. */
+    private var slideOutStyle: Boolean = true
 
-    // Cover animation state.
+    // Paged cover animation state.
     private var animOld: PaginatedChapter? = null
     private var animOldPage: Int = 0
     private var animOldHeader: String = ""
@@ -58,6 +70,23 @@ class ReaderPageView @JvmOverloads constructor(
     private var animProgress: Float = 1f
     private var animForward: Boolean = true
     private var animator: ValueAnimator? = null
+
+    // Continuous-scroll state.
+    private var scrollY: Float = 0f
+    private var maxScroll: Int = 0
+    private var currentScrollPage: Int = 0
+    private var scrollPaginated: PaginatedChapter? = null
+    private var scrollGeometry: PageGeometry? = null
+    private var scrollAnimTargetPage: Int? = null
+    private var flingAdvancePending: Boolean = false
+    private val scroller = OverScroller(context)
+    private var velocityTracker: VelocityTracker? = null
+    private var lastTouchY: Float = 0f
+    private var dragging: Boolean = false
+    private var pullDownAccum: Float = 0f
+    private var endPullAccum: Float = 0f
+    private var pullBookmarkFired: Boolean = false
+    private var endAdvanceFired: Boolean = false
 
     private val headerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
@@ -76,9 +105,9 @@ class ReaderPageView @JvmOverloads constructor(
     private val edgeShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val batteryFramePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val batteryFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val scrollBarPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val batteryBoltPath = Path()
     private val rect = RectF()
-    private val path = Path()
     private var density = resources.displayMetrics.density
 
     private val downX = FloatArray(1)
@@ -108,6 +137,8 @@ class ReaderPageView @JvmOverloads constructor(
         autoTurnTotalMs: Long = 0L,
         batteryPercent: Int = -1,
         batteryCharging: Boolean = false,
+        readingMode: String = "paged",
+        pageTurnStyle: String = "slide",
     ) {
         density = geometry.density
         this.warmth = warmth.coerceIn(0f, 0.3f)
@@ -117,13 +148,15 @@ class ReaderPageView @JvmOverloads constructor(
         this.autoTurnTotalMs = autoTurnTotalMs.coerceAtLeast(0L)
         this.batteryPercent = batteryPercent
         this.batteryCharging = batteryCharging
+        this.scrollMode = readingMode == "scroll"
+        this.slideOutStyle = pageTurnStyle != "cover"
         highlightPaint.color = palette.accent.copy(alpha = 0.30f).toArgb()
         val oldPaginated = this.paginated
         val oldIndex = this.pageIndex
         val oldGeometry = this.geometry
         val indexChanged = oldPaginated !== paginated || oldIndex != pageIndex
         val sameChapter = oldPaginated != null && paginated != null && oldPaginated === paginated
-        val canAnimate = animate && indexChanged && sameChapter && oldGeometry == geometry && kotlin.math.abs(pageIndex - oldIndex) == 1
+        val canAnimate = !scrollMode && animate && indexChanged && sameChapter && oldGeometry == geometry && abs(pageIndex - oldIndex) == 1
 
         if (canAnimate) {
             animator?.cancel()
@@ -155,7 +188,7 @@ class ReaderPageView @JvmOverloads constructor(
                 })
                 start()
             }
-        } else if (indexChanged || oldGeometry != geometry) {
+        } else if (indexChanged || oldGeometry != geometry || scrollMode) {
             animator?.cancel()
             animator = null
             animOld = null
@@ -172,24 +205,32 @@ class ReaderPageView @JvmOverloads constructor(
         this.footerRight = percentText
         this.bookmarked = isBookmarked
         val pageCount = paginated?.pages?.size ?: 0
-        this.footerLeft = if (paginated != null && pageCount > 0) "第 ${pageIndex.coerceIn(0, pageCount - 1) + 1} / $pageCount 页" else ""
 
         headerPaint.textSize = 12f * density
         headerPaint.color = palette.secondary.toArgb()
         footerPaint.textSize = 11.5f * density
         footerPaint.color = palette.secondary.toArgb()
         placeholderPaint.color = palette.text.copy(alpha = 0.08f).toArgb()
+
+        if (scrollMode) {
+            syncScroll(paginated, pageIndex, geometry)
+        } else {
+            scrollPaginated = null
+            scrollGeometry = null
+            scrollAnimTargetPage = null
+            flingAdvancePending = false
+            scroller.forceFinished(true)
+        }
+
+        val shownPage = if (scrollMode && paginated != null && pageCount > 0) currentScrollPage else pageIndex
         contentDescription = if (paginated != null && pageCount > 0) {
             val battery = if (this.batteryPercent in 0..100) {
                 "电量 ${this.batteryPercent}%" + (if (this.batteryCharging) "（充电中）" else "") + "。"
             } else ""
-            "第 ${pageIndex + 1} 页，共 $pageCount 页。" + battery + (if (this.autoTurnActive) "自动翻页中。" else "") + accessibilityPageText.take(1800)
+            "第 ${shownPage.coerceIn(0, pageCount - 1) + 1} 页，共 $pageCount 页。" + battery +
+                (if (this.autoTurnActive) "自动翻页中。" else "") + accessibilityPageText.take(1800)
         } else ""
-        if (indexChanged || oldGeometry != geometry || canAnimate) {
-            invalidate()
-        } else {
-            invalidate()
-        }
+        invalidate()
     }
 
     fun clearPage() {
@@ -197,8 +238,118 @@ class ReaderPageView @JvmOverloads constructor(
         animOld = null
         paginated = null
         pageIndex = 0
+        scrollPaginated = null
+        scrollGeometry = null
+        scrollY = 0f
+        maxScroll = 0
+        currentScrollPage = 0
+        scrollAnimTargetPage = null
+        flingAdvancePending = false
+        scroller.forceFinished(true)
         invalidate()
     }
+
+    // ----- continuous scroll helpers -----
+
+    private fun slotHeight(): Int = geometry?.contentHeight?.coerceAtLeast(1) ?: 1
+
+    private fun lastPageIndex(): Int = (paginated?.pages?.size ?: 1).minus(1).coerceAtLeast(0)
+
+    private fun pageForScroll(y: Float): Int = (y / slotHeight()).toInt().coerceIn(0, lastPageIndex())
+
+    private fun syncScroll(pg: PaginatedChapter?, pageIndex: Int, geo: PageGeometry) {
+        val pageCount = pg?.pages?.size ?: 0
+        if (pg == null || pageCount == 0) {
+            scrollPaginated = null
+            scrollGeometry = null
+            scrollY = 0f
+            maxScroll = 0
+            currentScrollPage = 0
+            scrollAnimTargetPage = null
+            flingAdvancePending = false
+            scroller.forceFinished(true)
+            return
+        }
+        val slot = geo.contentHeight.coerceAtLeast(1)
+        val newMax = ((pageCount - 1).coerceAtLeast(0)) * slot
+        val chapterChanged = scrollPaginated !== pg || scrollGeometry != geo
+        val clampedPage = pageIndex.coerceIn(0, pageCount - 1)
+        scrollPaginated = pg
+        scrollGeometry = geo
+        maxScroll = newMax
+        if (chapterChanged) {
+            scroller.forceFinished(true)
+            scrollAnimTargetPage = null
+            flingAdvancePending = false
+            scrollY = (clampedPage * slot).toFloat().coerceIn(0f, newMax.toFloat())
+            currentScrollPage = clampedPage
+            return
+        }
+        if (clampedPage != currentScrollPage && scrollAnimTargetPage != clampedPage) {
+            // An external jump (tap zone, TOC, search hit, slider, auto-turn) within the same chapter.
+            val from = scrollY.roundToInt().coerceIn(0, newMax)
+            val targetY = (clampedPage * slot).coerceIn(0, newMax)
+            scrollAnimTargetPage = clampedPage
+            scroller.forceFinished(true)
+            scroller.startScroll(0, from, 0, targetY - from, SCROLL_ANIM_MS)
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun setScrollYFromUser(value: Float) {
+        val clamped = value.coerceIn(0f, maxScroll.toFloat())
+        if (clamped == scrollY) return
+        scrollY = clamped
+        scrollAnimTargetPage = null
+        val page = pageForScroll(scrollY)
+        if (page != currentScrollPage) {
+            currentScrollPage = page
+            onScrollPage?.invoke(page)
+        }
+        invalidate()
+    }
+
+    private fun startScrollToPage(targetPage: Int) {
+        val slot = slotHeight()
+        val from = scrollY.roundToInt().coerceIn(0, maxScroll)
+        val targetY = (targetPage * slot).coerceIn(0, maxScroll)
+        scrollAnimTargetPage = targetPage
+        scroller.forceFinished(true)
+        scroller.startScroll(0, from, 0, targetY - from, SCROLL_ANIM_MS)
+        postInvalidateOnAnimation()
+    }
+
+    override fun computeScroll() {
+        if (!scrollMode) return
+        if (scroller.computeScrollOffset()) {
+            val newY = scroller.currY.coerceIn(0, maxScroll).toFloat()
+            scrollY = newY
+            if (scrollAnimTargetPage == null) {
+                val page = pageForScroll(scrollY)
+                if (page != currentScrollPage) {
+                    currentScrollPage = page
+                    onScrollPage?.invoke(page)
+                }
+            }
+            postInvalidateOnAnimation()
+            return
+        }
+        val target = scrollAnimTargetPage
+        if (target != null) {
+            scrollAnimTargetPage = null
+            scrollY = (target * slotHeight()).toFloat().coerceIn(0f, maxScroll.toFloat())
+            if (currentScrollPage != target) {
+                currentScrollPage = target
+                onScrollPage?.invoke(target)
+            }
+            postInvalidateOnAnimation()
+        } else if (flingAdvancePending) {
+            flingAdvancePending = false
+            if (scrollY >= maxScroll - 0.5f) onScrollEnd?.invoke()
+        }
+    }
+
+    // ----- drawing -----
 
     override fun onDraw(canvas: Canvas) {
         val pal = palette ?: return
@@ -207,57 +358,145 @@ class ReaderPageView @JvmOverloads constructor(
         val pg = paginated
         if (pg == null || pg.pages.isEmpty()) return
 
-        val old = animOld
-        val oldGeo = animOldGeometry
-        if (old != null && oldGeo != null && animProgress < 1f) {
-            val p = animProgress.coerceIn(0f, 1f)
-            // The page being covered (or uncovered) darkens slightly, as if a fresh sheet is laid over it.
-            val scrimAlpha = (0.14f * p * 255f).roundToInt().coerceIn(0, 255)
-            if (animForward) {
-                // Previous page underneath, dimmed; the new page slides in from the right with a soft shadow.
-                drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
-                scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
-                canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
-                val offsetX = geo.widthPx * (1f - p)
-                drawCoverEdgeShadow(canvas, offsetX, p, geo.widthPx, geo.heightPx)
-                val save = canvas.save()
-                canvas.translate(offsetX, 0f)
-                drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
-                canvas.restoreToCount(save)
-            } else {
-                // New page underneath, dimmed; the old page slides away to the right, still casting a shadow.
-                drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
-                scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
-                canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
-                val offsetX = geo.widthPx * p
-                drawCoverEdgeShadow(canvas, offsetX, p, geo.widthPx, geo.heightPx)
-                val save = canvas.save()
-                canvas.translate(offsetX, 0f)
-                drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
-                canvas.restoreToCount(save)
-            }
+        if (scrollMode) {
+            drawScrollMode(canvas, pg, geo, style, pal)
         } else {
-            drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+            val old = animOld
+            val oldGeo = animOldGeometry
+            if (old != null && oldGeo != null && animProgress < 1f) {
+                val p = animProgress.coerceIn(0f, 1f)
+                // True when the moving page is leaving the screen, which reveals the static page beneath it.
+                val leaving = if (slideOutStyle) animForward else !animForward
+                // The page beneath starts dimmed when revealed / while being covered and eases back to normal by the end,
+                // so there is no brightness jump on the final frame.
+                val dim = if (leaving) (1f - p) else p
+                val scrimAlpha = (0.14f * dim * 255f).roundToInt().coerceIn(0, 255)
+                // The edge shadow of a page that is sliding off fades to nothing before the animation ends.
+                val shadowProgress = p * (if (leaving) kotlin.math.sqrt((1f - p).coerceAtLeast(0f)) else 1f)
+                if (slideOutStyle) {
+                    // "旧页滑出" — the page being left slides along the reading direction (left for forward).
+                    if (animForward) {
+                        // Next page (new) waits underneath; current page (old) slides out to the left on top.
+                        drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+                        scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
+                        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
+                        val offsetX = -geo.widthPx * p
+                        drawEdgeShadow(canvas, offsetX + geo.widthPx, shadowToLeft = false, progress = shadowProgress, widthPx = geo.widthPx, heightPx = geo.heightPx)
+                        val save = canvas.save()
+                        canvas.translate(offsetX, 0f)
+                        drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
+                        canvas.restoreToCount(save)
+                    } else {
+                        // Current page (old) waits underneath; previous page (new) slides in from the left on top.
+                        drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
+                        scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
+                        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
+                        val offsetX = -geo.widthPx * (1f - p)
+                        drawEdgeShadow(canvas, offsetX + geo.widthPx, shadowToLeft = false, progress = shadowProgress, widthPx = geo.widthPx, heightPx = geo.heightPx)
+                        val save = canvas.save()
+                        canvas.translate(offsetX, 0f)
+                        drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+                        canvas.restoreToCount(save)
+                    }
+                } else {
+                    // "新页覆盖" — the incoming page is on top, sliding in from the right.
+                    if (animForward) {
+                        drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
+                        scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
+                        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
+                        val offsetX = geo.widthPx * (1f - p)
+                        drawEdgeShadow(canvas, offsetX, shadowToLeft = true, progress = shadowProgress, widthPx = geo.widthPx, heightPx = geo.heightPx)
+                        val save = canvas.save()
+                        canvas.translate(offsetX, 0f)
+                        drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+                        canvas.restoreToCount(save)
+                    } else {
+                        drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+                        scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
+                        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
+                        val offsetX = geo.widthPx * p
+                        drawEdgeShadow(canvas, offsetX, shadowToLeft = true, progress = shadowProgress, widthPx = geo.widthPx, heightPx = geo.heightPx)
+                        val save = canvas.save()
+                        canvas.translate(offsetX, 0f)
+                        drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
+                        canvas.restoreToCount(save)
+                    }
+                }
+            } else {
+                drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+            }
         }
         if (warmth > 0f) {
             canvas.drawColor(android.graphics.Color.argb((warmth * 255f).roundToInt(), 255, 171, 64))
         }
     }
 
+    /** Continuous vertical reading: all pages of the chapter stacked into one scrollable column. */
+    private fun drawScrollMode(canvas: Canvas, pg: PaginatedChapter, geo: PageGeometry, style: ReaderStyle, pal: ThemePalette) {
+        if (pg.pages.isEmpty()) return
+        val pageCount = pg.pages.size
+        pageBgPaint.color = pal.bg.toArgb()
+        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), pageBgPaint)
+        val slot = geo.contentHeight.coerceAtLeast(1)
+        val maxS = ((pageCount - 1).coerceAtLeast(0)) * slot
+        val y = scrollY.coerceIn(0f, maxS.toFloat())
+        val topPage = (y / slot).toInt().coerceIn(0, pageCount - 1)
+        val bottomPage = ((y + slot - 1f) / slot).toInt().coerceIn(topPage, pageCount - 1)
+        val right = (geo.contentLeft + geo.contentWidth).toFloat()
+
+        val save = canvas.save()
+        canvas.clipRect(geo.contentLeft.toFloat(), geo.contentTop.toFloat(), right, (geo.contentTop + geo.contentHeight).toFloat())
+        canvas.translate(geo.contentLeft.toFloat(), geo.contentTop.toFloat() - y)
+        for (i in topPage..bottomPage) {
+            val cs = canvas.save()
+            canvas.translate(0f, i * slot.toFloat())
+            drawPageBody(canvas, pg, pg.pages[i], geo, pal, highlight)
+            canvas.restoreToCount(cs)
+        }
+        canvas.restoreToCount(save)
+
+        drawHeader(canvas, geo, pal, headerTitle, clockText, isCurrentPage = true)
+        drawFooter(canvas, pg, topPage, geo, pal, footerRight, bookmarked)
+        drawAutoBar(canvas, geo, pal, isCurrentPage = true)
+
+        // Slim scroll indicator along the right edge of the content area.
+        if (maxS > 0) {
+            val contentTop = geo.contentTop.toFloat()
+            val contentH = geo.contentHeight.toFloat()
+            val thumbH = (contentH * contentH / (pageCount * slot.toFloat())).coerceAtLeast(24f * density)
+            val travel = (contentH - thumbH).coerceAtLeast(0f)
+            val thumbTop = contentTop + travel * (y / maxS.toFloat())
+            val w = 2.5f * density
+            val left = geo.widthPx - 4.5f * density
+            scrollBarPaint.color = pal.secondary.copy(alpha = 0.38f).toArgb()
+            rect.set(left, thumbTop, left + w, thumbTop + thumbH)
+            canvas.drawRoundRect(rect, w / 2f, w / 2f, scrollBarPaint)
+        }
+    }
+
     /**
-     * Soft gradient cast by the leading edge of the sliding page onto the static page underneath.
-     * [edgeX] is the left edge of the moving page; the shadow extends to its left.
+     * Soft gradient cast by the edge of the moving page onto the static page underneath.
+     * [edgeX] is the vertical edge of the moving page that faces the uncovered area.
+     * [shadowToLeft] = true for a shadow extending to the left of [edgeX], false for one extending to the right.
      */
-    private fun drawCoverEdgeShadow(canvas: Canvas, edgeX: Float, progress: Float, widthPx: Int, heightPx: Int) {
+    private fun drawEdgeShadow(canvas: Canvas, edgeX: Float, shadowToLeft: Boolean, progress: Float, widthPx: Int, heightPx: Int) {
         val shadowW = 18f * density
-        val end = edgeX.coerceAtMost(widthPx.toFloat())
-        val start = (end - shadowW).coerceAtLeast(0f)
-        if (end - start < 0.5f) return
-        val strength = (0.34f * progress.coerceIn(0f, 1f))
+        val strength = 0.34f * progress.coerceIn(0f, 1f)
         val mid = android.graphics.Color.argb((strength * 0.42f * 255f).roundToInt(), 0, 0, 0)
         val edge = android.graphics.Color.argb((strength * 255f).roundToInt(), 0, 0, 0)
-        edgeShadowPaint.shader = LinearGradient(start, 0f, end, 0f, intArrayOf(0x00000000, mid, edge), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
-        canvas.drawRect(start, 0f, end, heightPx.toFloat(), edgeShadowPaint)
+        if (shadowToLeft) {
+            val end = edgeX.coerceAtMost(widthPx.toFloat())
+            val start = (end - shadowW).coerceAtLeast(0f)
+            if (end - start < 0.5f) return
+            edgeShadowPaint.shader = LinearGradient(start, 0f, end, 0f, intArrayOf(0x00000000, mid, edge), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+            canvas.drawRect(start, 0f, end, heightPx.toFloat(), edgeShadowPaint)
+        } else {
+            val start = edgeX.coerceAtLeast(0f)
+            val end = (start + shadowW).coerceAtMost(widthPx.toFloat())
+            if (end - start < 0.5f) return
+            edgeShadowPaint.shader = LinearGradient(start, 0f, end, 0f, intArrayOf(edge, mid, 0x00000000), floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP)
+            canvas.drawRect(start, 0f, end, heightPx.toFloat(), edgeShadowPaint)
+        }
         edgeShadowPaint.shader = null
     }
 
@@ -308,28 +547,10 @@ class ReaderPageView @JvmOverloads constructor(
         else -> pal.secondary.toArgb()
     }
 
-    private fun drawPage(
-        canvas: Canvas,
-        pg: PaginatedChapter,
-        index: Int,
-        geo: PageGeometry,
-        style: ReaderStyle,
-        pal: ThemePalette,
-        header: String,
-        percentText: String,
-        clock: String,
-        marked: Boolean,
-        hl: TextHighlight?,
-        isCurrentPage: Boolean,
-    ) {
-        if (pg.pages.isEmpty()) return
-        val page = pg.pages[index.coerceIn(0, pg.pages.size - 1)]
-        // Fill only this page's own rectangle so a translated page never erases the page beneath it.
-        pageBgPaint.color = pal.bg.toArgb()
-        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), pageBgPaint)
+    /** Fixed header: chapter title on the left; clock / auto-turn label, battery glyph and percent on the right. */
+    private fun drawHeader(canvas: Canvas, geo: PageGeometry, pal: ThemePalette, header: String, clock: String, isCurrentPage: Boolean) {
         val right = (geo.contentLeft + geo.contentWidth).toFloat()
         val autoActive = isCurrentPage && autoTurnActive && autoTurnTotalMs > 0L
-        // Header: draw the right-hand group first (clock / auto-turn + battery), then fit the title into what is left.
         val rightLabel = if (autoActive) "自动翻页 ${((autoTurnRemainingMs + 999L) / 1000L)}s" else clock
         val rightColor = headerRightColor(pal, autoActive)
         headerPaint.color = rightColor
@@ -355,7 +576,11 @@ class ReaderPageView @JvmOverloads constructor(
             canvas.drawText(shown.toString(), geo.contentLeft.toFloat(), geo.headerBaselinePx, headerPaint)
         }
         headerPaint.color = pal.secondary.toArgb()
-        // Footer
+    }
+
+    private fun drawFooter(canvas: Canvas, pg: PaginatedChapter, index: Int, geo: PageGeometry, pal: ThemePalette, percentText: String, marked: Boolean) {
+        val right = (geo.contentLeft + geo.contentWidth).toFloat()
+        footerPaint.color = pal.secondary.toArgb()
         var leftTextX = geo.contentLeft.toFloat()
         if (marked) {
             val r = 2.6f * density
@@ -363,14 +588,56 @@ class ReaderPageView @JvmOverloads constructor(
             canvas.drawCircle(leftTextX + r, cy, r, markerPaint.apply { color = pal.accent.toArgb() })
             leftTextX += 9f * density
         }
-        canvas.drawText("第 ${index.coerceIn(0, pg.pages.size - 1) + 1} / ${pg.pages.size} 页", leftTextX, geo.footerBaselinePx, footerPaint)
-        val rightText = percentText
-        canvas.drawText(rightText, right - footerPaint.measureText(rightText), geo.footerBaselinePx, footerPaint)
+        val safeIndex = index.coerceIn(0, (pg.pages.size - 1).coerceAtLeast(0))
+        canvas.drawText("第 ${safeIndex + 1} / ${pg.pages.size} 页", leftTextX, geo.footerBaselinePx, footerPaint)
+        canvas.drawText(percentText, right - footerPaint.measureText(percentText), geo.footerBaselinePx, footerPaint)
+    }
 
-        // Body
+    /** Thin countdown bar along the very bottom edge while automatic page turning is active. */
+    private fun drawAutoBar(canvas: Canvas, geo: PageGeometry, pal: ThemePalette, isCurrentPage: Boolean) {
+        if (!(isCurrentPage && autoTurnActive && autoTurnTotalMs > 0L)) return
+        val barH = 2.5f * density
+        val top = geo.heightPx - barH
+        autoTrackPaint.color = pal.secondary.copy(alpha = 0.18f).toArgb()
+        autoBarPaint.color = pal.accent.toArgb()
+        canvas.drawRect(0f, top, geo.widthPx.toFloat(), geo.heightPx.toFloat(), autoTrackPaint)
+        val fraction = (autoTurnRemainingMs.toFloat() / autoTurnTotalMs.toFloat()).coerceIn(0f, 1f)
+        canvas.drawRect(0f, top, geo.widthPx * fraction, geo.heightPx.toFloat(), autoBarPaint)
+    }
+
+    /** Draws one whole paged screen: own background rectangle, header, footer, body and auto-turn bar. */
+    private fun drawPage(
+        canvas: Canvas,
+        pg: PaginatedChapter,
+        index: Int,
+        geo: PageGeometry,
+        @Suppress("UNUSED_PARAMETER") style: ReaderStyle,
+        pal: ThemePalette,
+        header: String,
+        percentText: String,
+        clock: String,
+        marked: Boolean,
+        hl: TextHighlight?,
+        isCurrentPage: Boolean,
+    ) {
+        if (pg.pages.isEmpty()) return
+        val page = pg.pages[index.coerceIn(0, pg.pages.size - 1)]
+        // Fill only this page's own rectangle so a translated page never erases the page beneath it.
+        pageBgPaint.color = pal.bg.toArgb()
+        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), pageBgPaint)
+        val right = (geo.contentLeft + geo.contentWidth).toFloat()
+        drawHeader(canvas, geo, pal, header, clock, isCurrentPage)
+        drawFooter(canvas, pg, index, geo, pal, percentText, marked)
         val save = canvas.save()
         canvas.clipRect(geo.contentLeft.toFloat(), geo.contentTop.toFloat(), right, (geo.contentTop + geo.contentHeight).toFloat())
         canvas.translate(geo.contentLeft.toFloat(), geo.contentTop.toFloat())
+        drawPageBody(canvas, pg, page, geo, pal, hl)
+        canvas.restoreToCount(save)
+        drawAutoBar(canvas, geo, pal, isCurrentPage)
+    }
+
+    /** Draws one page's items with the canvas origin translated to the page's content top-left. */
+    private fun drawPageBody(canvas: Canvas, pg: PaginatedChapter, page: PageSlice, geo: PageGeometry, pal: ThemePalette, hl: TextHighlight?) {
         for (item in page.items) {
             val layout = item.layout
             if (layout != null) {
@@ -424,45 +691,36 @@ class ReaderPageView @JvmOverloads constructor(
                 }
             }
         }
-        canvas.restoreToCount(save)
-
-        // Thin countdown bar along the very bottom edge while automatic page turning is active.
-        if (autoActive) {
-            val barH = 2.5f * density
-            val top = geo.heightPx - barH
-            autoTrackPaint.color = pal.secondary.copy(alpha = 0.18f).toArgb()
-            autoBarPaint.color = pal.accent.toArgb()
-            canvas.drawRect(0f, top, geo.widthPx.toFloat(), geo.heightPx.toFloat(), autoTrackPaint)
-            val fraction = (autoTurnRemainingMs.toFloat() / autoTurnTotalMs.toFloat()).coerceIn(0f, 1f)
-            canvas.drawRect(0f, top, geo.widthPx * fraction, geo.heightPx.toFloat(), autoBarPaint)
-        }
     }
 
-    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+    // ----- touch handling -----
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (scrollMode) return handleScrollTouch(event)
         when (event.actionMasked) {
-            android.view.MotionEvent.ACTION_DOWN -> {
+            MotionEvent.ACTION_DOWN -> {
                 downX[0] = event.x
                 downY[0] = event.y
                 downTime = System.currentTimeMillis()
                 return true
             }
-            android.view.MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_UP -> {
                 if (paginated == null) return true
                 val dx = event.x - downX[0]
                 val dy = event.y - downY[0]
-                val absDx = kotlin.math.abs(dx)
-                val absDy = kotlin.math.abs(dy)
+                val absDx = abs(dx)
+                val absDy = abs(dy)
                 val dt = System.currentTimeMillis() - downTime
                 val swipeSlop = touchSlop * 2
                 if (absDx > swipeSlop && absDx > absDy) {
-                    // Horizontal swipe: left = next page, right = previous page.
+                    // Horizontal swipe (paged mode): left = next page, right = previous page.
                     if (dx < 0) onNext?.invoke() else onPrev?.invoke()
                     performClick()
                     return true
                 }
                 if (absDy > swipeSlop && absDy > absDx) {
-                    // Vertical swipe: up = next page, down = previous page.
-                    if (dy < 0) onNext?.invoke() else onPrev?.invoke()
+                    // Vertical swipe (paged mode): swipe down marks a bookmark; swipe up is ignored.
+                    if (dy > 0) onBookmarkSwipe?.invoke()
                     performClick()
                     return true
                 }
@@ -478,8 +736,116 @@ class ReaderPageView @JvmOverloads constructor(
                 }
                 return true
             }
+            MotionEvent.ACTION_CANCEL -> return true
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun handleScrollTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                scroller.forceFinished(true)
+                if (scrollAnimTargetPage != null) {
+                    scrollAnimTargetPage = null
+                    val page = pageForScroll(scrollY)
+                    if (page != currentScrollPage) {
+                        currentScrollPage = page
+                        onScrollPage?.invoke(page)
+                    }
+                }
+                flingAdvancePending = false
+                downX[0] = event.x
+                downY[0] = event.y
+                downTime = System.currentTimeMillis()
+                lastTouchY = event.y
+                dragging = false
+                pullDownAccum = 0f
+                endPullAccum = 0f
+                pullBookmarkFired = false
+                endAdvanceFired = false
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                velocityTracker?.addMovement(event)
+                if (paginated == null) return true
+                val y = event.y
+                val dy = lastTouchY - y // > 0 when the finger moves up (revealing later content)
+                lastTouchY = y
+                if (!dragging && (abs(event.x - downX[0]) > touchSlop || abs(y - downY[0]) > touchSlop)) dragging = true
+                if (!dragging) return true
+                if (dy > 0f) {
+                    if (scrollY >= maxScroll - 0.5f) {
+                        // Already at the end of the chapter: pulling further pages into view advances to the next chapter.
+                        endPullAccum += dy
+                        if (!endAdvanceFired && endPullAccum > END_PULL_DP * density) {
+                            endAdvanceFired = true
+                            onScrollEnd?.invoke()
+                        }
+                    } else {
+                        setScrollYFromUser(scrollY + dy)
+                        endPullAccum = 0f
+                    }
+                    pullDownAccum = 0f
+                } else if (dy < 0f) {
+                    if (scrollY <= 0.5f) {
+                        // At the top of the chapter, pulling down marks a bookmark (same as swipe-down in paged mode).
+                        pullDownAccum += -dy
+                        if (!pullBookmarkFired && pullDownAccum > BOOKMARK_PULL_DP * density) {
+                            pullBookmarkFired = true
+                            onBookmarkSwipe?.invoke()
+                        }
+                    } else {
+                        setScrollYFromUser(scrollY + dy)
+                        pullDownAccum = 0f
+                    }
+                    endPullAccum = 0f
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val vt = velocityTracker
+                var vy = 0f
+                if (vt != null) {
+                    vt.addMovement(event)
+                    vt.computeCurrentVelocity(1000)
+                    vy = vt.yVelocity
+                    vt.recycle()
+                    velocityTracker = null
+                }
+                if (paginated == null) return true
+                if (dragging) {
+                    if (abs(vy) > FLING_MIN_VELOCITY) {
+                        if (!endAdvanceFired && vy < -FLING_ADVANCE_VELOCITY) flingAdvancePending = true
+                        scroller.fling(0, scrollY.roundToInt().coerceIn(0, maxScroll), 0, (-vy).roundToInt(), 0, 0, 0, maxScroll)
+                        postInvalidateOnAnimation()
+                    }
+                    return true
+                }
+                // Tap zones also work in scroll mode: taps glide one screen / open the menu.
+                val dt = System.currentTimeMillis() - downTime
+                val dx = event.x - downX[0]
+                val dy = event.y - downY[0]
+                if (abs(dx) < touchSlop && abs(dy) < touchSlop && dt < 400) {
+                    val w = width.toFloat().coerceAtLeast(1f)
+                    when {
+                        event.x < w * 0.28f -> onPrev?.invoke()
+                        event.x > w * 0.72f -> onNext?.invoke()
+                        else -> onCenterTap?.invoke()
+                    }
+                    performClick()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                velocityTracker?.recycle()
+                velocityTracker = null
+                dragging = false
+                return true
+            }
+        }
+        return true
     }
 
     override fun performClick(): Boolean {
@@ -516,12 +882,22 @@ class ReaderPageView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         animator?.cancel()
+        velocityTracker?.recycle()
+        velocityTracker = null
+        scroller.forceFinished(true)
         super.onDetachedFromWindow()
     }
 
     companion object {
         private const val ANIM_DURATION_MS = 280L
+        private const val SCROLL_ANIM_MS = 280
         private const val LOW_BATTERY_COLOR = 0xFFB3261E.toInt()
+        /** Finger travel (dp) past the end of a chapter before the next chapter is requested. */
+        private const val END_PULL_DP = 56f
+        /** Finger travel (dp) down from the top of a chapter before it counts as a bookmark gesture. */
+        private const val BOOKMARK_PULL_DP = 64f
+        private const val FLING_MIN_VELOCITY = 600f
+        private const val FLING_ADVANCE_VELOCITY = 1900f
 
         private val imageExecutor = Executors.newFixedThreadPool(2) { r ->
             Thread(r, "readnovel-image").apply { isDaemon = true }

@@ -12,6 +12,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.printToString
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ApplicationProvider
@@ -145,9 +147,12 @@ class ReaderFlowTest {
 
     private fun app(): ReadNovelApp = ApplicationProvider.getApplicationContext()
 
-    private fun openBookReady() {
+    private fun openBookReady(readingMode: String = "paged", pageTurnStyle: String = "slide") {
         seedBook()
         openStudyTab()
+        runBlocking {
+            app().container.settingsRepository.update { it.copy(readingMode = readingMode, pageTurnStyle = pageTurnStyle) }
+        }
         waitFor(10_000) { rule.onAllNodesWithText("测试之书").fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithText("测试之书").performClick()
         repeat(25) {
@@ -157,42 +162,53 @@ class ReaderFlowTest {
     }
 
     @Test
-    fun verticalSwipeTurnsPagesForwardAndBack() {
-        openBookReady()
-        // Swipe up -> next page.
+    fun pagedSwipeDownMarksBookmarkAndVerticalSwipeNoLongerTurnsPages() {
+        openBookReady("paged")
+        // Swiping up in paged mode no longer turns the page.
         rule.onRoot().performTouchInput { swipeUp() }
-        pumpOnce()
-        waitFor(8_000) {
-            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 }
-        }
-        assert(runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 })
+        repeat(4) { pumpOnce(); Thread.sleep(30) }
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0 })
+        assertEquals(0, runBlocking { app().container.libraryRepository.getBookmarksAll().count { it.bookId == bookId } })
 
-        // Swipe down -> previous page, back to the start of the chapter.
+        // Swiping down marks the current page with a bookmark.
         rule.onRoot().performTouchInput { swipeDown() }
         pumpOnce()
-        waitFor(8_000) {
-            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) == 0 }
-        }
+        waitFor(8_000) { runBlocking { app().container.libraryRepository.getBookmarksAll().any { it.bookId == bookId } } }
+        val marks = runBlocking { app().container.libraryRepository.getBookmarksAll().filter { it.bookId == bookId } }
+        assertEquals(1, marks.size)
+        assertEquals(0, marks.first().charOffset)
+
+        // A second swipe down neither duplicates the bookmark nor turns the page.
+        rule.onRoot().performTouchInput { swipeDown() }
+        repeat(4) { pumpOnce(); Thread.sleep(30) }
+        assertEquals(1, runBlocking { app().container.libraryRepository.getBookmarksAll().count { it.bookId == bookId } })
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0 })
+        runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 
     @Test
-    fun tapZonesTurnPagesForwardAndBack() {
-        openBookReady()
-        // Right zone -> next page (legacy Robolectric metrics still produce more than one page for chapter 1).
-        rule.onRoot().performTouchInput { click(androidx.compose.ui.geometry.Offset(width * 0.9f, height * 0.5f)) }
-        pumpOnce()
-        waitFor(8_000) {
-            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 }
+    fun scrollModeDragsContentAndPullDownAtTopMarksBookmark() {
+        openBookReady("scroll")
+        // At the top of the chapter, pulling down fires the bookmark gesture.
+        rule.onRoot().performTouchInput {
+            swipe(start = Offset(width * 0.5f, height * 0.55f), end = Offset(width * 0.5f, height * 0.95f), durationMillis = 500)
         }
-        val forward = runBlocking { app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0 }
-        assert(forward > 0)
+        pumpOnce()
+        waitFor(8_000) { runBlocking { app().container.libraryRepository.getBookmarksAll().any { it.bookId == bookId } } }
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0 })
 
-        // Left zone -> previous page, back to the chapter's first page.
-        rule.onRoot().performTouchInput { click(androidx.compose.ui.geometry.Offset(width * 0.1f, height * 0.5f)) }
-        pumpOnce()
-        waitFor(8_000) {
-            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) == 0 }
+        // Dragging the finger up scrolls the continuous text; page / chapter progress moves forward without a page-turn animation.
+        rule.onRoot().performTouchInput {
+            swipe(start = Offset(width * 0.5f, height * 0.94f), end = Offset(width * 0.5f, height * 0.06f), durationMillis = 600)
         }
+        pumpOnce()
+        waitFor(10_000) {
+            runBlocking {
+                val p = app().container.libraryRepository.getProgress(bookId)
+                p != null && (p.chapterIdx > 0 || p.charOffset > 0)
+            }
+        }
+        runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 
     @Test
@@ -261,6 +277,28 @@ class ReaderFlowTest {
         rule.onRoot().performTouchInput { click(center) }
         pumpOnce()
         waitFor(5_000) { rule.onAllNodesWithText("自动翻页").fetchSemanticsNodes().isNotEmpty() }
+        runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
+    }
+
+    @Test
+    fun autoTurnScrollsDownOneScreenInScrollMode() {
+        openBookReady("scroll")
+        runBlocking {
+            app().container.settingsRepository.update { it.copy(autoTurnIntervalSec = 3f) }
+        }
+        repeat(12) {
+            pumpOnce()
+            Thread.sleep(40)
+        }
+        rule.onRoot().performTouchInput { click(center) }
+        pumpOnce()
+        waitFor(5_000) { rule.onAllNodesWithText("自动翻页").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("自动翻页").performClick()
+
+        // In scroll mode, automatic page turning advances the reading position by one screen.
+        waitFor(20_000) {
+            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 }
+        }
         runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 }

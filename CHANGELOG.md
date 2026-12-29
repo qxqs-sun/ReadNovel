@@ -2,6 +2,25 @@
 
 All notable changes to ReadNovel are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-29
+
+Turns reading into real continuous scrolling, makes the page-turn direction adjustable, and turns the vertical swipe into a bookmark gesture.
+
+### Added
+
+- **上下滚动阅读 (continuous scroll, new default)**: the chapter is laid out as one tall vertical column; drag to scroll with fling inertia, a slim scroll indicator on the right edge, fixed header (title / battery / clock) and footer (page index / percent). Scrolling past the end of a chapter (pull up or fast fling) loads the next chapter from its top; tapping the side zones glides one screen up/down; tapping the centre still opens the menu. User scrolling updates the reading position, progress saving and the auto-turn countdown exactly like paging did.
+- **Cover direction setting**: “排版与主题 → 覆盖方向” switches paged animation between **旧页滑出** (new default: forward = current page slides out to the left revealing the next page; backward = previous page slides in from the left) and **新页覆盖** (forward = next page slides in from the right over the current page; backward = current page slides out to the right). Shadow side and dimming follow the moving layer; the shadow/dim fade out before the final frame so there is no brightness pop.
+- **Swipe down marks a bookmark**: in paged mode, swiping down on any page adds a bookmark for the current page (repeating shows “本页已有书签” instead of duplicating or removing); in scroll mode, pulling down at the top of a chapter fires the same gesture. The menu button keeps its add/remove toggle.
+- **Auto page turn in scroll mode**: `onNext()` now advances one screen by smooth-scrolling the column, so the existing auto-turn timer works in both modes (paged: one page per interval; scroll: one screen per interval) and still stops at the end of the book.
+- **Tests**: 30 total (was 27). `ReaderFlowTest` gained swipe-down-bookmark / vertical-swipe-no-longer-turns-pages, scroll drag + pull-down bookmark, and scroll-mode auto-turn cases; `ReaderPageViewTest` now also drives both animation directions and paged / scroll touch handling with raw `MotionEvent`s.
+
+### Changed
+
+- `ReadingSettings` adds `readingMode` (`"scroll"` default / `"paged"`) and `pageTurnStyle` (`"slide"` default / `"cover"`); older saved settings without these keys pick up the new defaults automatically. Database and backup formats are unchanged.
+- Vertical swipes in paged mode no longer turn pages: swipe up is ignored, swipe down marks a bookmark. Horizontal swipes and tap zones are unchanged.
+- Reader menu hint is mode-aware (“上下滚动阅读 · 章首下拉加书签” / “点击/左右滑动翻页 · 下滑加书签”); typography sheet now groups 阅读方式 / 翻页动画 / 覆盖方向 / 自动翻页间隔 with an explanatory note.
+- README, PHJ110 checklist, technical plan status note and the new `docs/v1.2-实现说明.md` document the behaviour.
+
 ## [1.1.1] - 2026-12-29
 
 Polish release for reading ergonomics: smoother page turns, a battery readout in the immersive reader, vertical swipe paging and opening on 书桌.
@@ -79,6 +98,7 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 - EPUB table layout is linearized, ruby annotations are omitted, in-body hyperlinks are inactive, and nested TOC levels are flattened in v1.0.
 - TXT Big5 encoding and manual chapter-rule editing are not exposed in the v1.0 UI.
 
+[1.2.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.0
 [1.1.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.1
 [1.1.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.0
 [1.0.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.0.0

@@ -119,6 +119,10 @@ data class ReadingSettings(
     val warmth: Float = 0f,
     /** Seconds between automatic page turns while 自动翻页 is running. */
     val autoTurnIntervalSec: Float = 15f,
+    /** "scroll" = 上下滚动阅读（默认）; "paged" = 左右翻页. */
+    val readingMode: String = "scroll",
+    /** Animation direction for paged mode: "slide" = 旧页滑出（默认）; "cover" = 新页覆盖. */
+    val pageTurnStyle: String = "slide",
 )
 
 data class ThemePalette(

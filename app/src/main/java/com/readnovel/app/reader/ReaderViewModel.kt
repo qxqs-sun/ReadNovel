@@ -434,6 +434,37 @@ class ReaderViewModel(
         viewModelScope.launch { repo.removeBookmark(id) }
     }
 
+    /**
+     * Adds a bookmark for the current page when triggered by a gesture (swipe down in paged mode,
+     * pull down at the top of a chapter in scroll mode). Never removes an existing bookmark.
+     */
+    fun markBookmarkFromGesture() {
+        val s = _state.value
+        val book = s.book ?: return
+        val pg = s.paginated ?: return
+        val page = pg.pages.getOrNull(s.pageIdx) ?: return
+        val meta = s.chapters.getOrNull(s.chapterIdx) ?: return
+        val existing = s.bookmarks.filter { it.chapterIdx == s.chapterIdx && it.charOffset >= page.startOffset && it.charOffset <= page.endOffset }
+        if (existing.isNotEmpty()) {
+            _state.update { it.copy(message = "本页已有书签") }
+            return
+        }
+        viewModelScope.launch {
+            val excerpt = TextUtil.excerptBefore(currentIr?.plainText.orEmpty(), page.startOffset)
+            repo.addBookmark(book, s.chapterIdx, meta.title, page.startOffset, excerpt.ifBlank { meta.title })
+            _state.update { it.copy(message = "已添加书签") }
+        }
+    }
+
+    /** Continuous-scroll mode: the page at the top of the viewport changed while the user scrolled. */
+    fun onScrolledToPage(page: Int) {
+        val s = _state.value
+        val pg = s.paginated ?: return
+        if (page !in pg.pages.indices || page == s.pageIdx) return
+        _state.update { it.copy(pageIdx = page, highlight = null) }
+        afterPageChanged()
+    }
+
     fun updateSearchQuery(query: String) {
         _searchState.value = SearchUiState(query = query)
         searchJob?.cancel()
@@ -486,10 +517,15 @@ class ReaderViewModel(
         val s = _state.value
         if (s.autoTurn || s.loading || s.book == null || s.error != null) return
         val interval = autoTurnIntervalMs()
+        val scrollMode = s.settings.readingMode == "scroll"
         _state.update {
             it.copy(
                 autoTurn = true,
-                message = "自动翻页已开启：每 ${interval / 1000L} 秒一页，点击屏幕中央可暂停",
+                message = if (scrollMode) {
+                    "自动翻页已开启：每 ${interval / 1000L} 秒向下滚动一屏，点击屏幕中央可暂停"
+                } else {
+                    "自动翻页已开启：每 ${interval / 1000L} 秒一页，点击屏幕中央可暂停"
+                },
             )
         }
         _autoTurnUi.value = AutoTurnUi(interval, interval)
