@@ -56,6 +56,16 @@ data class ChapterIr(
 
 enum class ReadingStatus { UNREAD, READING, FINISHED }
 
+/** A custom bookshelf. [UNSORTED_SHELF_ID] is a virtual shelf for books not assigned to any real shelf. */
+const val UNSORTED_SHELF_ID = "__unsorted__"
+
+data class Shelf(
+    val id: String,
+    val name: String,
+    val createdAt: Long,
+    val bookCount: Int,
+)
+
 data class BookWithProgress(
     val id: String,
     val title: String,
@@ -68,6 +78,7 @@ data class BookWithProgress(
     val lastOpenedAt: Long?,
     val isPlaceholder: Boolean,
     val progress: ReadingProgress?,
+    val shelfIds: Set<String> = emptySet(),
 ) {
     val status: ReadingStatus
         get() = when {
@@ -106,6 +117,8 @@ data class ReadingSettings(
     val pageTurn: String = "cover",
     val appBrightness: Float = -1f,
     val warmth: Float = 0f,
+    /** Seconds between automatic page turns while 自动翻页 is running. */
+    val autoTurnIntervalSec: Float = 15f,
 )
 
 data class ThemePalette(

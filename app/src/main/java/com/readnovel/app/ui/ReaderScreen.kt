@@ -141,6 +141,7 @@ fun ReaderScreen(
     val vm: ReaderViewModel = viewModel(factory = ReaderViewModel.factory(container, bookId))
     val state by vm.state.collectAsStateWithLifecycle()
     val searchState by vm.searchState.collectAsStateWithLifecycle()
+    val autoTurnUi = vm.autoTurnUi.collectAsStateWithLifecycle()
     val palette = state.palette
     val density = LocalDensity.current.density
     val pageView = remember { ReaderPageView(context) }
@@ -203,13 +204,22 @@ fun ReaderScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) vm.flushProgress()
+            if (event == Lifecycle.Event.ON_STOP) {
+                vm.stopAutoTurn()
+                vm.flushProgress()
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            vm.stopAutoTurn()
             vm.flushProgress()
         }
+    }
+
+    // Any overlay (menu, TOC, typography, search) pauses automatic page turning.
+    LaunchedEffect(menuVisible, sheet, showSearch) {
+        if (menuVisible || sheet != null || showSearch) vm.stopAutoTurn()
     }
 
     LaunchedEffect(state.message) {
@@ -249,7 +259,7 @@ fun ReaderScreen(
                     Button(
                         onClick = { vm.flushProgress(); onBack() },
                         colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
-                    ) { Text("返回书架") }
+                    ) { Text("返回书房") }
                 }
             }
             else -> {
@@ -269,6 +279,7 @@ fun ReaderScreen(
                                 } else {
                                     val style = buildReaderStyle(state.settings, palette, context.resources, container.fontManager)
                                     val title = state.chapters.getOrNull(state.chapterIdx)?.title ?: state.book?.title.orEmpty()
+                                    val auto = autoTurnUi.value
                                     v.setPage(
                                         paginated = pg,
                                         pageIndex = state.pageIdx,
@@ -283,6 +294,9 @@ fun ReaderScreen(
                                         warmth = state.settings.warmth,
                                         highlight = state.highlight,
                                         accessibilityPageText = vm.pageTextForAccessibility(state),
+                                        autoTurnActive = state.autoTurn,
+                                        autoTurnRemainingMs = auto.remainingMs,
+                                        autoTurnTotalMs = auto.intervalMs,
                                     )
                                 }
                             },
@@ -309,11 +323,16 @@ fun ReaderScreen(
                             state = state,
                             palette = palette,
                             bookmarked = vm.currentPageContainsBookmark(state),
+                            autoTurn = state.autoTurn,
                             onBack = { vm.flushProgress(); onBack() },
                             onToggleBookmark = { vm.toggleBookmark() },
                             onOpenToc = { sheet = ReaderSheet.TOC },
                             onOpenSearch = { menuVisible = false; vm.clearSearch(); showSearch = true },
                             onOpenTypography = { sheet = ReaderSheet.TYPOGRAPHY },
+                            onToggleAutoTurn = {
+                                vm.toggleAutoTurn()
+                                menuVisible = false
+                            },
                             onJumpPercent = { v -> vm.jumpToPercent(v); menuVisible = false },
                             onDismiss = { menuVisible = false },
                         )
@@ -388,11 +407,13 @@ private fun ReaderMenuOverlay(
     state: ReaderUiState,
     palette: ThemePalette,
     bookmarked: Boolean,
+    autoTurn: Boolean,
     onBack: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenToc: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenTypography: () -> Unit,
+    onToggleAutoTurn: () -> Unit,
     onJumpPercent: (Float) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -401,6 +422,7 @@ private fun ReaderMenuOverlay(
     val pageCount = state.paginated?.pageCount ?: 0
     var dragValue by remember { mutableFloatStateOf(-1f) }
     val noIndication = remember { MutableInteractionSource() }
+    val compactButton = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
 
     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.22f))) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -414,7 +436,7 @@ private fun ReaderMenuOverlay(
                     Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回书架", tint = palette.text) }
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回书房", tint = palette.text) }
                     Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
                         Text(chapterTitle, color = palette.text, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
@@ -438,16 +460,25 @@ private fun ReaderMenuOverlay(
                 shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = onOpenSearch, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) { Text("搜索本书") }
-                        TextButton(onClick = onOpenTypography, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) { Text("排版与主题") }
-                        Spacer(Modifier.weight(1f))
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = onOpenSearch, contentPadding = compactButton, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) { Text("搜索本书") }
+                        TextButton(onClick = onOpenTypography, contentPadding = compactButton, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) { Text("排版与主题") }
+                        TextButton(onClick = onToggleAutoTurn, contentPadding = compactButton, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) {
+                            Text(
+                                if (autoTurn) "停止翻页" else "自动翻页",
+                                fontWeight = if (autoTurn) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "第 ${(state.pageIdx + 1).coerceAtMost(pageCount.coerceAtLeast(1))} / ${pageCount.coerceAtLeast(1)} 页 · 第 ${state.chapterIdx + 1} / ${state.chapters.size.coerceAtLeast(1)} 章",
                             color = palette.secondary,
                             fontSize = 12.sp,
                         )
+                        Spacer(Modifier.weight(1f))
+                        Text("全书 ${TextUtil.formatPercent(state.percent)}", color = palette.secondary, fontSize = 12.sp)
                     }
                     Slider(
                         value = if (dragValue >= 0f) dragValue else state.percent,
@@ -465,10 +496,10 @@ private fun ReaderMenuOverlay(
                         ),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp)) {
-                        Text("全书 ${TextUtil.formatPercent(state.percent)}", color = palette.secondary, fontSize = 12.sp)
-                        Spacer(Modifier.weight(1f))
+                    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("左右点击翻页 · 中间点击菜单", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
+                        Spacer(Modifier.weight(1f))
+                        Text("每 ${state.settings.autoTurnIntervalSec.roundToInt()} 秒自动翻页", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
                     }
                 }
             }
@@ -679,6 +710,19 @@ private fun TypographySheetContent(
             SheetPill("覆盖", settings.pageTurn != "none") { onUpdate { it.copy(pageTurn = "cover") } }
             SheetPill("无动画", settings.pageTurn == "none") { onUpdate { it.copy(pageTurn = "none") } }
         }
+        SheetSlider(
+            label = "自动翻页间隔",
+            value = settings.autoTurnIntervalSec.coerceIn(3f, 120f),
+            range = 3f..120f,
+            valueText = { "${it.roundToInt()} 秒 / 页" },
+            onCommit = { v -> onUpdate { it.copy(autoTurnIntervalSec = v.roundToInt().toFloat()) } },
+        )
+        Text(
+            "阅读时点击屏幕中央，在菜单里开启“自动翻页”；再次点击屏幕中央即可暂停。",
+            style = MaterialTheme.typography.bodyMedium,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
 
         Text("字体", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 18.dp, bottom = 8.dp))
         val fontItems = remember(fonts, settings.fontId) { fonts }

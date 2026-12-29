@@ -20,12 +20,14 @@ import java.util.zip.ZipOutputStream
 
 @Serializable
 data class BackupManifest(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val appVersion: String = "",
     val exportedAt: Long = 0,
     val bookCount: Int = 0,
     val progressCount: Int = 0,
     val bookmarkCount: Int = 0,
+    val shelfCount: Int = 0,
+    val membershipCount: Int = 0,
 )
 
 @Serializable
@@ -65,12 +67,22 @@ data class BackupBookmark(
     val createdAt: Long = 0,
 )
 
+@Serializable
+data class BackupShelf(
+    val id: String,
+    val name: String,
+    val createdAt: Long = 0,
+    val bookIds: List<String> = emptyList(),
+)
+
 data class RestoreReport(
     val matchedBooks: Int,
     val placeholders: Int,
     val progressRestored: Int,
     val bookmarksRestored: Int,
     val settingsRestored: Boolean,
+    val shelvesRestored: Int = 0,
+    val membershipsRestored: Int = 0,
 )
 
 class BackupManager(
@@ -85,14 +97,18 @@ class BackupManager(
             val books = repo.getAllBooks()
             val progress = repo.getProgressAll()
             val bookmarks = repo.getBookmarksAll()
+            val shelves = repo.getShelvesAll()
+            val memberships = repo.getMembershipsAll()
             val settings = settingsRepo.current()
             val manifest = BackupManifest(
-                schemaVersion = 1,
+                schemaVersion = 2,
                 appVersion = BuildConfig.VERSION_NAME,
                 exportedAt = System.currentTimeMillis(),
                 bookCount = books.size,
                 progressCount = progress.size,
                 bookmarkCount = bookmarks.size,
+                shelfCount = shelves.size,
+                membershipCount = memberships.size,
             )
             val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("无法写入备份文件")
             ZipOutputStream(out).use { zip ->
@@ -131,6 +147,19 @@ class BackupManager(
                         },
                     ),
                 )
+                put(
+                    "shelves.json",
+                    json.encodeToString(
+                        shelves.map { shelf ->
+                            BackupShelf(
+                                id = shelf.id,
+                                name = shelf.name,
+                                createdAt = shelf.createdAt,
+                                bookIds = memberships.filter { it.shelfId == shelf.id }.map { it.bookId },
+                            )
+                        },
+                    ),
+                )
                 put("settings.json", json.encodeToString(settings))
             }
             Result.success(manifest)
@@ -149,7 +178,7 @@ class BackupManager(
                         val entry = zip.nextEntry ?: break
                         if (entry.isDirectory) continue
                         val name = entry.name.substringAfterLast('/')
-                        if (name !in setOf("manifest.json", "books.json", "progress.json", "bookmarks.json", "settings.json")) continue
+                        if (name !in setOf("manifest.json", "books.json", "progress.json", "bookmarks.json", "shelves.json", "settings.json")) continue
                         val bytes = zip.readBytes()
                         totalBytes += bytes.size
                         if (totalBytes > 32 * 1024 * 1024) throw IllegalStateException("备份文件过大")
@@ -159,10 +188,17 @@ class BackupManager(
             } ?: throw IllegalStateException("无法读取备份文件")
             val manifestText = entries["manifest.json"] ?: throw IllegalStateException("不是有效的 ReadNovel 备份（缺少 manifest.json）")
             val manifest = json.decodeFromString<BackupManifest>(manifestText)
-            if (manifest.schemaVersion > 1) throw IllegalStateException("备份来自更新版本的应用，当前版本无法恢复")
+            if (manifest.schemaVersion > 2) throw IllegalStateException("备份来自更新版本的应用，当前版本无法恢复")
             val backupBooks = entries["books.json"]?.let { json.decodeFromString<List<BackupBook>>(it) } ?: emptyList()
             val backupProgress = entries["progress.json"]?.let { json.decodeFromString<List<BackupProgress>>(it) } ?: emptyList()
             val backupBookmarks = entries["bookmarks.json"]?.let { json.decodeFromString<List<BackupBookmark>>(it) } ?: emptyList()
+            val backupShelves = entries["shelves.json"]?.let { raw ->
+                try {
+                    json.decodeFromString<List<BackupShelf>>(raw)
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            } ?: emptyList()
 
             var matched = 0
             var placeholders = 0
@@ -232,6 +268,30 @@ class BackupManager(
                 bookmarksRestored++
             }
 
+            var shelvesRestored = 0
+            var membershipsRestored = 0
+            if (backupShelves.isNotEmpty()) {
+                val localShelves = ArrayList(repo.getShelvesAll())
+                val shelfById = HashMap<String, String>()
+                val shelfByName = HashMap<String, String>()
+                localShelves.forEach { shelfById[it.id] = it.id; shelfByName[it.name.lowercase()] = it.id }
+                for (bs in backupShelves) {
+                    val name = bs.name.trim()
+                    if (name.isEmpty()) continue
+                    val targetId = shelfById[bs.id] ?: shelfByName[name.lowercase()] ?: run {
+                        val created = repo.createShelf(name).getOrNull() ?: return@run null
+                        shelvesRestored++
+                        shelfById[created.id] = created.id
+                        shelfByName[created.name.lowercase()] = created.id
+                        created.id
+                    } ?: continue
+                    for (backupBookId in bs.bookIds) {
+                        val bookId = idMap[backupBookId] ?: continue
+                        if (repo.addBookToShelf(bookId, targetId)) membershipsRestored++
+                    }
+                }
+            }
+
             var settingsRestored = false
             entries["settings.json"]?.let { raw ->
                 try {
@@ -246,7 +306,17 @@ class BackupManager(
                 }
             }
 
-            Result.success(RestoreReport(matched, placeholders, progressRestored, bookmarksRestored, settingsRestored))
+            Result.success(
+                RestoreReport(
+                    matchedBooks = matched,
+                    placeholders = placeholders,
+                    progressRestored = progressRestored,
+                    bookmarksRestored = bookmarksRestored,
+                    settingsRestored = settingsRestored,
+                    shelvesRestored = shelvesRestored,
+                    membershipsRestored = membershipsRestored,
+                ),
+            )
         } catch (e: Exception) {
             Result.failure(IllegalStateException(e.message ?: "恢复备份失败"))
         }

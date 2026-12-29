@@ -2,6 +2,36 @@
 
 All notable changes to ReadNovel are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-29
+
+Adds browsing and classification for larger libraries (书桌 / 书柜), renames the library tab to 书房, and brings hands-free reading.
+
+### Added
+
+- **Three-tab navigation**: bottom bar with **书房** (all books, the former library page), **书桌** (recently opened books) and **书柜** (custom shelves). The bar is hidden in the reader, settings and shelf detail pages.
+- **书桌 (Desk)**: keeps the last 12 opened books ordered by most recent `lastOpenedAt`; a “继续阅读” card with excerpt, progress and chapter count for the latest book, plus a “最近翻过” grid for the rest; empty states guide the user to 书房.
+- **书柜 (Shelves)**: create / rename / delete custom shelves (1–20 characters, case-insensitive unique names); many-to-many book ↔ shelf membership; shelf detail with a “管理《…》” checkbox dialog for adding/removing books; “加入书柜” in every book's `⋮` menu with multi-select and inline shelf creation; a virtual **未分类** view for books not on any shelf; deleting a shelf or a book cascades only memberships, never the other side.
+- **自动翻页 (Auto page turn)**: start from the reader menu; header shows “自动翻页 Ns” and a thin countdown bar runs along the bottom edge; interval 3–120 s per page (default 15 s) stored in `ReadingSettings.autoTurnIntervalSec`. The countdown restarts after manual turns / jumps / re-layout, pauses while a chapter is being laid out, and stops on opening the menu, TOC, typography sheet, search, leaving the app, layout errors, or reaching the end of the book.
+- **Backup v2**: backups now include `shelves.json` (shelves + member book ids) and set `schemaVersion = 2`; v1 backups still restore. `RestoreReport` reports restored shelves and memberships.
+- **Room schema v2**: `shelves(id, name, createdAt)` and `book_shelves(bookId, shelfId)` with cascading foreign keys, plus `MIGRATION_1_2` so upgrades from v1.0.0 keep all data.
+- **Tests**: 25 tests total (was 20). New: `MigrationTest`, `ShelfRepositoryTest` (CRUD, validation, cascades, backup round-trip), `ShelfFlowTest` (Compose end-to-end for 书桌 / 书柜), auto-turn case in `ReaderFlowTest`, extended `AppSmokeTest` for tab navigation.
+
+### Changed
+
+- The default start page and top bar are now titled **书房**; empty-state wording updated (“不申请任何权限 · 只读取你主动选择或分享的文件”).
+- Reader menu bottom actions reorganised: `搜索本书`, `排版与主题`, `自动翻页`; page info and “全书 %” share one row; typography sheet gained “自动翻页间隔”.
+- Settings backup descriptions mention shelves; permission row reads “不声明任何权限”; version row reads `ReadNovel 1.1.0`.
+- README, PHJ110 acceptance checklist and implementation notes updated for v1.1.0.
+
+### Fixed
+
+- Worked around a Compose infinite-measure hang when an `OutlinedTextField` with `fillMaxWidth()` is placed inside an `AlertDialog`; dialog text fields now use a fixed width.
+
+### Known limitations
+
+- Still not physically verified on an OPPO A58x (PHJ110); real-device pacing of auto page turn and the new pages need the acceptance checklist run.
+- Highlights / annotations / notes export, TTS listening, PDF / CBZ, vertical scrolling, custom theme colours, FTS index, statistics, MOBI / AZW3 / FB2 and sync remain future work.
+
 ## [1.0.0] - 2026-12-28
 
 First public release: a pure, offline, local-first reader for Android 8.0+ (primarily validated against the design for OPPO A58x / Android 13).
@@ -25,4 +55,5 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 - EPUB table layout is linearized, ruby annotations are omitted, in-body hyperlinks are inactive, and nested TOC levels are flattened in v1.0.
 - TXT Big5 encoding and manual chapter-rule editing are not exposed in the v1.0 UI.
 
+[1.1.0]: https://github.com/your-org/readnovel/releases/tag/v1.1.0
 [1.0.0]: https://github.com/your-org/readnovel/releases/tag/v1.0.0

@@ -25,9 +25,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 data class TextHighlight(
     val chapterIdx: Int,
@@ -50,7 +52,17 @@ data class ReaderUiState(
     val layoutError: String? = null,
     val message: String? = null,
     val highlight: TextHighlight? = null,
+    val autoTurn: Boolean = false,
 )
+
+/** Countdown shown while automatic page turning is active. Updated on its own flow to avoid recomposing the reader. */
+data class AutoTurnUi(
+    val remainingMs: Long = 0L,
+    val intervalMs: Long = 15_000L,
+) {
+    val remainingSec: Int get() = kotlin.math.ceil(remainingMs / 1000.0).toInt().coerceAtLeast(0)
+    val fraction: Float get() = if (intervalMs <= 0L) 0f else (remainingMs.toFloat() / intervalMs.toFloat()).coerceIn(0f, 1f)
+}
 
 data class SearchUiState(
     val query: String = "",
@@ -74,6 +86,13 @@ class ReaderViewModel(
     private val _searchState = MutableStateFlow(SearchUiState())
     val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
     private var searchJob: Job? = null
+
+    private val _autoTurnUi = MutableStateFlow(AutoTurnUi())
+    val autoTurnUi: StateFlow<AutoTurnUi> = _autoTurnUi.asStateFlow()
+    private var autoTurnJob: Job? = null
+    /** Bumped on every page / chapter change so the auto-turn countdown restarts on manual turns. */
+    private var pageSerial = 0L
+    private var layoutPending = false
 
     private var viewportW = 0
     private var viewportH = 0
@@ -200,6 +219,7 @@ class ReaderViewModel(
         if (viewportW <= 0 || viewportH <= 0) return
         val gen = ++generation
         layoutJob?.cancel()
+        layoutPending = true
         layoutJob = viewModelScope.launch {
             performLayout(gen, ch, pendingOffset)
         }
@@ -235,6 +255,7 @@ class ReaderViewModel(
             }
             pendingHighlight = null
             currentIr = ir
+            layoutPending = false
             _state.update {
                 it.copy(
                     chapterIdx = chapterIdx,
@@ -249,6 +270,7 @@ class ReaderViewModel(
             throw ce
         } catch (e: Exception) {
             if (gen == generation) {
+                layoutPending = false
                 _state.update { it.copy(layoutError = e.message ?: "本章排版失败") }
             }
         }
@@ -258,6 +280,7 @@ class ReaderViewModel(
         buildReaderStyle(settings, palette, resources, fontManager)
 
     private fun afterPageChanged() {
+        pageSerial++
         val s = _state.value
         val pg = s.paginated ?: return
         val page = pg.pages.getOrNull(s.pageIdx) ?: return
@@ -306,20 +329,25 @@ class ReaderViewModel(
         container.appScope.launch { persistPending(p) }
     }
 
-    fun onNext() {
+    /** Advances one page (or into the next chapter). Returns false when the book has ended or no page is ready. */
+    fun onNext(): Boolean {
         val s = _state.value
-        val pg = s.paginated ?: return
+        val pg = s.paginated ?: return false
         if (s.layoutError != null) {
             requestLayoutAt(s.chapterIdx, currentPageStartOffset(s))
-            return
+            return true
         }
-        if (s.pageIdx + 1 < pg.pageCount) {
+        return if (s.pageIdx + 1 < pg.pageCount) {
             _state.update { it.copy(pageIdx = it.pageIdx + 1, layoutError = null, highlight = null) }
             afterPageChanged()
+            true
         } else if (s.chapterIdx + 1 < s.chapters.size) {
             requestLayoutAt(s.chapterIdx + 1, 0)
+            true
         } else {
+            stopAutoTurn()
             _state.update { it.copy(message = "已读到全书末尾") }
+            false
         }
     }
 
@@ -445,6 +473,70 @@ class ReaderViewModel(
         _state.update { it.copy(message = null) }
     }
 
+    // ----- automatic page turning (自动翻页) -----
+
+    private fun autoTurnIntervalMs(): Long =
+        (_state.value.settings.autoTurnIntervalSec.coerceIn(MIN_AUTO_TURN_SEC, MAX_AUTO_TURN_SEC) * 1000f).roundToLong()
+
+    fun toggleAutoTurn() {
+        if (_state.value.autoTurn) stopAutoTurn() else startAutoTurn()
+    }
+
+    fun startAutoTurn() {
+        val s = _state.value
+        if (s.autoTurn || s.loading || s.book == null || s.error != null) return
+        val interval = autoTurnIntervalMs()
+        _state.update {
+            it.copy(
+                autoTurn = true,
+                message = "自动翻页已开启：每 ${interval / 1000L} 秒一页，点击屏幕中央可暂停",
+            )
+        }
+        _autoTurnUi.value = AutoTurnUi(interval, interval)
+        autoTurnJob?.cancel()
+        autoTurnJob = viewModelScope.launch {
+            var seenSerial = pageSerial
+            var remaining = autoTurnIntervalMs()
+            while (isActive && _state.value.autoTurn) {
+                val cur = _state.value
+                if (cur.layoutError != null) {
+                    stopAutoTurn()
+                    break
+                }
+                if (cur.paginated == null || layoutPending) {
+                    // Layout is in flight (chapter switch, rotation, theme change): hold the countdown.
+                    seenSerial = pageSerial
+                    remaining = autoTurnIntervalMs()
+                    _autoTurnUi.value = AutoTurnUi(remaining, remaining)
+                    delay(AUTO_TURN_TICK_MS)
+                    continue
+                }
+                if (pageSerial != seenSerial) {
+                    // A manual turn or jump happened; restart the countdown on the new page.
+                    seenSerial = pageSerial
+                    remaining = autoTurnIntervalMs()
+                }
+                val interval = autoTurnIntervalMs().coerceAtLeast(1000L)
+                _autoTurnUi.value = AutoTurnUi(remaining.coerceIn(0L, interval), interval)
+                delay(AUTO_TURN_TICK_MS)
+                remaining -= AUTO_TURN_TICK_MS
+                if (remaining > 0L) continue
+                if (!_state.value.autoTurn) break
+                val advanced = onNext()
+                if (!advanced) break
+                seenSerial = pageSerial
+                remaining = autoTurnIntervalMs()
+            }
+        }
+    }
+
+    fun stopAutoTurn() {
+        autoTurnJob?.cancel()
+        autoTurnJob = null
+        if (_state.value.autoTurn) _state.update { it.copy(autoTurn = false) }
+        _autoTurnUi.value = AutoTurnUi()
+    }
+
     fun pageTextForAccessibility(s: ReaderUiState = _state.value): String {
         val pg = s.paginated ?: return ""
         val page = pg.pages.getOrNull(s.pageIdx) ?: return ""
@@ -455,11 +547,16 @@ class ReaderViewModel(
     }
 
     override fun onCleared() {
+        autoTurnJob?.cancel()
         flushProgress()
         super.onCleared()
     }
 
     companion object {
+        const val AUTO_TURN_TICK_MS = 200L
+        const val MIN_AUTO_TURN_SEC = 3f
+        const val MAX_AUTO_TURN_SEC = 120f
+
         fun factory(container: AppContainer, bookId: String): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")

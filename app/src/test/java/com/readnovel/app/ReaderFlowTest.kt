@@ -205,4 +205,32 @@ class ReaderFlowTest {
         // Restore defaults so other tests in the same JVM are not affected by DataStore's singleton.
         runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
+
+    @Test
+    fun autoTurnAdvancesPageAndPausesWhenMenuOpens() {
+        openBookReady()
+        runBlocking {
+            app().container.settingsRepository.update { it.copy(autoTurnIntervalSec = 3f) }
+        }
+        // Settings changes trigger a re-layout; let it finish before starting auto turn.
+        repeat(12) {
+            pumpOnce()
+            Thread.sleep(40)
+        }
+        rule.onRoot().performTouchInput { click(center) }
+        pumpOnce()
+        waitFor(5_000) { rule.onAllNodesWithText("自动翻页").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("自动翻页").performClick()
+
+        // After the 3 second interval the page turns by itself and progress moves past the first page.
+        waitFor(20_000) {
+            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 }
+        }
+
+        // Tapping the centre opens the menu and pauses automatic page turning (the action reverts to 自动翻页).
+        rule.onRoot().performTouchInput { click(center) }
+        pumpOnce()
+        waitFor(5_000) { rule.onAllNodesWithText("自动翻页").fetchSemanticsNodes().isNotEmpty() }
+        runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
+    }
 }

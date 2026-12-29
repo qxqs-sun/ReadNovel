@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 书房：摊开的书 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M4,5.5C6.8,5.2 9.4,6 11.3,7.5L11.3,19C9.4,17.6 6.8,17 4,17.5Z" />
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M20,5.5C17.2,5.2 14.6,6 12.7,7.5L12.7,19C14.6,17.6 17.2,17 20,17.5Z" />
+</vector>

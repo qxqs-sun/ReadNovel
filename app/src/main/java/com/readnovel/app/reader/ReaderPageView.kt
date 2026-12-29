@@ -42,6 +42,9 @@ class ReaderPageView @JvmOverloads constructor(
     private var bookmarked: Boolean = false
     private var warmth: Float = 0f
     private var highlight: TextHighlight? = null
+    private var autoTurnActive: Boolean = false
+    private var autoTurnRemainingMs: Long = 0L
+    private var autoTurnTotalMs: Long = 0L
 
     // Cover animation state.
     private var animOld: PaginatedChapter? = null
@@ -63,6 +66,8 @@ class ReaderPageView @JvmOverloads constructor(
     private val placeholderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val autoTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val autoBarPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
     private val path = Path()
     private var density = resources.displayMetrics.density
@@ -86,10 +91,16 @@ class ReaderPageView @JvmOverloads constructor(
         warmth: Float = 0f,
         highlight: TextHighlight? = null,
         accessibilityPageText: String = "",
+        autoTurnActive: Boolean = false,
+        autoTurnRemainingMs: Long = 0L,
+        autoTurnTotalMs: Long = 0L,
     ) {
         density = geometry.density
         this.warmth = warmth.coerceIn(0f, 0.3f)
         this.highlight = highlight
+        this.autoTurnActive = autoTurnActive && autoTurnTotalMs > 0L
+        this.autoTurnRemainingMs = autoTurnRemainingMs.coerceAtLeast(0L)
+        this.autoTurnTotalMs = autoTurnTotalMs.coerceAtLeast(0L)
         highlightPaint.color = palette.accent.copy(alpha = 0.30f).toArgb()
         val oldPaginated = this.paginated
         val oldIndex = this.pageIndex
@@ -155,7 +166,7 @@ class ReaderPageView @JvmOverloads constructor(
         val availableHeader = geometry.contentWidth * 0.68f
         headerShown = if (headerTitle.isBlank()) "" else TextUtils.ellipsize(headerTitle, headerPaint, availableHeader, TextUtils.TruncateAt.END).toString()
         contentDescription = if (paginated != null && pageCount > 0) {
-            "第 ${pageIndex + 1} 页，共 $pageCount 页。${accessibilityPageText.take(1800)}"
+            "第 ${pageIndex + 1} 页，共 $pageCount 页。" + (if (this.autoTurnActive) "自动翻页中。" else "") + accessibilityPageText.take(1800)
         } else ""
         if (indexChanged || oldGeometry != geometry || canAnimate) {
             invalidate()
@@ -183,20 +194,20 @@ class ReaderPageView @JvmOverloads constructor(
         val oldGeo = animOldGeometry
         if (old != null && oldGeo != null && animProgress < 1f) {
             if (animForward) {
-                drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null)
+                drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
                 canvas.save()
                 canvas.translate(geo.widthPx * (1f - animProgress), 0f)
-                drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight)
+                drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight, true)
                 canvas.restore()
             } else {
-                drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight)
+                drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight, true)
                 canvas.save()
                 canvas.translate(geo.widthPx * animProgress, 0f)
-                drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null)
+                drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
                 canvas.restore()
             }
         } else {
-            drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight)
+            drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight, true)
         }
         if (warmth > 0f) {
             canvas.drawColor(android.graphics.Color.argb((warmth * 255f).roundToInt(), 255, 171, 64))
@@ -215,16 +226,22 @@ class ReaderPageView @JvmOverloads constructor(
         clock: String,
         marked: Boolean,
         hl: TextHighlight?,
+        isCurrentPage: Boolean,
     ) {
         if (pg.pages.isEmpty()) return
         val page = pg.pages[index.coerceIn(0, pg.pages.size - 1)]
         // Background first so sliding pages cover what is underneath.
         canvas.drawColor(pal.bg.toArgb())
         val right = (geo.contentLeft + geo.contentWidth).toFloat()
+        val autoActive = isCurrentPage && autoTurnActive && autoTurnTotalMs > 0L
         // Header
+        headerPaint.color = pal.secondary.toArgb()
         canvas.drawText(header, geo.contentLeft.toFloat(), geo.headerBaselinePx, headerPaint)
-        val clockWidth = headerPaint.measureText(clock)
-        canvas.drawText(clock, right - clockWidth, geo.headerBaselinePx, headerPaint)
+        val headerRight = if (autoActive) "自动翻页 ${((autoTurnRemainingMs + 999L) / 1000L)}s" else clock
+        if (autoActive) headerPaint.color = pal.accent.toArgb()
+        val clockWidth = headerPaint.measureText(headerRight)
+        canvas.drawText(headerRight, right - clockWidth, geo.headerBaselinePx, headerPaint)
+        headerPaint.color = pal.secondary.toArgb()
         // Footer
         var leftTextX = geo.contentLeft.toFloat()
         if (marked) {
@@ -295,6 +312,17 @@ class ReaderPageView @JvmOverloads constructor(
             }
         }
         canvas.restoreToCount(save)
+
+        // Thin countdown bar along the very bottom edge while automatic page turning is active.
+        if (autoActive) {
+            val barH = 2.5f * density
+            val top = geo.heightPx - barH
+            autoTrackPaint.color = pal.secondary.copy(alpha = 0.18f).toArgb()
+            autoBarPaint.color = pal.accent.toArgb()
+            canvas.drawRect(0f, top, geo.widthPx.toFloat(), geo.heightPx.toFloat(), autoTrackPaint)
+            val fraction = (autoTurnRemainingMs.toFloat() / autoTurnTotalMs.toFloat()).coerceIn(0f, 1f)
+            canvas.drawRect(0f, top, geo.widthPx * fraction, geo.heightPx.toFloat(), autoBarPaint)
+        }
     }
 
     override fun onTouchEvent(event: android.view.MotionEvent): Boolean {

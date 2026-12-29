@@ -87,6 +87,14 @@ data class BookmarkEntity(
     val createdAt: Long,
 )
 
+/** Projection used by the shelf list: shelf plus how many books it holds. */
+data class ShelfSummary(
+    val id: String,
+    val name: String,
+    val createdAt: Long,
+    val bookCount: Int,
+)
+
 /** Projection used by the library screen: book plus a flattened progress row (if any). */
 data class BookRow(
     @Embedded val book: BookEntity,
@@ -95,4 +103,36 @@ data class BookRow(
     val pExcerpt: String?,
     val pPercent: Float?,
     val pUpdatedAt: Long?,
+)
+
+/** A user-defined bookshelf (书柜). Books are linked through [BookShelfEntity]. */
+@Entity(tableName = "shelves")
+data class ShelfEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val createdAt: Long,
+)
+
+@Entity(
+    tableName = "book_shelves",
+    primaryKeys = ["bookId", "shelfId"],
+    foreignKeys = [
+        ForeignKey(
+            entity = BookEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["bookId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+        ForeignKey(
+            entity = ShelfEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["shelfId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("bookId"), Index("shelfId")],
+)
+data class BookShelfEntity(
+    val bookId: String,
+    val shelfId: String,
 )

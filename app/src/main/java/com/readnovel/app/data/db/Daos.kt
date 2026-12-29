@@ -97,3 +97,49 @@ interface BookmarkDao {
     @Query("DELETE FROM bookmarks WHERE id = :id")
     suspend fun delete(id: String)
 }
+
+@Dao
+interface ShelfDao {
+    @Query(
+        "SELECT s.id AS id, s.name AS name, s.createdAt AS createdAt, COUNT(bs.bookId) AS bookCount " +
+            "FROM shelves s LEFT JOIN book_shelves bs ON bs.shelfId = s.id " +
+            "GROUP BY s.id, s.name, s.createdAt ORDER BY s.createdAt ASC, s.name COLLATE NOCASE ASC",
+    )
+    fun observeShelves(): Flow<List<ShelfSummary>>
+
+    @Query("SELECT * FROM shelves ORDER BY createdAt ASC, name COLLATE NOCASE ASC")
+    suspend fun getAll(): List<ShelfEntity>
+
+    @Query("SELECT * FROM shelves WHERE id = :id")
+    suspend fun get(id: String): ShelfEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(shelf: ShelfEntity)
+
+    @Query("DELETE FROM shelves WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("SELECT bookId, shelfId FROM book_shelves")
+    fun observeMemberships(): Flow<List<BookShelfEntity>>
+
+    @Query("SELECT bookId, shelfId FROM book_shelves")
+    suspend fun getMemberships(): List<BookShelfEntity>
+
+    @Query("SELECT shelfId FROM book_shelves WHERE bookId = :bookId ORDER BY shelfId")
+    suspend fun shelfIdsForBook(bookId: String): List<String>
+
+    @Query("SELECT bookId FROM book_shelves WHERE shelfId = :shelfId")
+    suspend fun bookIdsInShelf(shelfId: String): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMemberships(rows: List<BookShelfEntity>): List<Long>
+
+    @Query("DELETE FROM book_shelves WHERE bookId = :bookId")
+    suspend fun deleteMembershipsForBook(bookId: String)
+
+    @Query("DELETE FROM book_shelves WHERE bookId = :bookId AND shelfId = :shelfId")
+    suspend fun deleteMembership(bookId: String, shelfId: String)
+
+    @Query("DELETE FROM book_shelves WHERE shelfId = :shelfId")
+    suspend fun deleteMembershipsForShelf(shelfId: String)
+}

@@ -56,7 +56,11 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                 val result = container.backupManager.export(context.contentResolver, uri)
                 busy = null
                 notice = result.fold(
-                    onSuccess = { "已导出：${it.bookCount} 本书、${it.progressCount} 条进度、${it.bookmarkCount} 个书签，以及排版设置。\n备份不含书籍正文。" },
+                    onSuccess = {
+                        "已导出：${it.bookCount} 本书、${it.progressCount} 条进度、${it.bookmarkCount} 个书签" +
+                            (if (it.shelfCount > 0) "、${it.shelfCount} 个书柜（${it.membershipCount} 条归类）" else "") +
+                            "，以及排版设置。\n备份不含书籍正文。"
+                    },
                     onFailure = { "导出失败：${it.message}" },
                 )
             }
@@ -74,6 +78,9 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
                             append("恢复完成：匹配本机书籍 ${it.matchedBooks} 本")
                             if (it.placeholders > 0) append("，待重新导入 ${it.placeholders} 本")
                             append("；恢复进度 ${it.progressRestored} 条、书签 ${it.bookmarksRestored} 个")
+                            if (it.shelvesRestored > 0 || it.membershipsRestored > 0) {
+                                append("、书柜 ${it.shelvesRestored} 个（归类 ${it.membershipsRestored} 条）")
+                            }
                             if (it.settingsRestored) append("、排版设置")
                             append("。")
                             if (it.placeholders > 0) append("\n标有“待导入原书”的书，导入同一文件后会自动合并进度与书签。")
@@ -102,7 +109,7 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
             SettingCard {
                 ActionRow(
                     title = "导出备份",
-                    subtitle = "书目信息、阅读进度、书签、排版设置；不含书籍正文",
+                    subtitle = "书目信息、阅读进度、书签、书柜归类、排版设置；不含书籍正文",
                     onClick = {
                         val name = "readnovel-backup-${SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())}.zip"
                         exportLauncher.launch(name)
@@ -118,7 +125,7 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
 
             SectionTitle("纯净承诺")
             SettingCard {
-                InfoRow("权限", "v1.0 不声明任何权限")
+                InfoRow("权限", "不声明任何权限")
                 InfoRow("网络", "无 INTERNET 权限，无法联网")
                 InfoRow("广告与统计", "无广告、无账号、无统计与崩溃上报 SDK")
                 InfoRow("文件", "只处理你主动选择或分享给本应用的文件")
@@ -128,7 +135,7 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit) {
 
             SectionTitle("关于")
             SettingCard {
-                InfoRow("版本", "ReadNovel ${BuildConfig.VERSION_NAME}（v1.0）")
+                InfoRow("版本", "ReadNovel ${BuildConfig.VERSION_NAME}")
                 ActionRow(title = "开源许可", subtitle = "GPL-3.0-or-later 及第三方组件声明", onClick = { showLicenses = true })
                 InfoRow("支持格式", "TXT（UTF-8 / UTF-16 / GB18030）、EPUB 2 / 3 重排")
             }
