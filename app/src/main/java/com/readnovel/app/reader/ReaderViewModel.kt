@@ -435,8 +435,8 @@ class ReaderViewModel(
     }
 
     /**
-     * Adds a bookmark for the current page when triggered by a gesture (swipe down in paged mode,
-     * pull down at the top of a chapter in scroll mode). Never removes an existing bookmark.
+     * Adds a bookmark for the current page when triggered by a gesture (swipe down in paged mode only).
+     * Never removes an existing bookmark.
      */
     fun markBookmarkFromGesture() {
         val s = _state.value
@@ -453,6 +453,20 @@ class ReaderViewModel(
             val excerpt = TextUtil.excerptBefore(currentIr?.plainText.orEmpty(), page.startOffset)
             repo.addBookmark(book, s.chapterIdx, meta.title, page.startOffset, excerpt.ifBlank { meta.title })
             _state.update { it.copy(message = "已添加书签") }
+        }
+    }
+
+    /**
+     * Continuous-scroll mode: the user pulled down / flung down at the top of the chapter.
+     * Scroll mode never marks bookmarks with this gesture; it goes back to the end of the previous chapter instead.
+     */
+    fun onScrollReachStart() {
+        val s = _state.value
+        if (s.paginated == null) return
+        if (s.chapterIdx > 0) {
+            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE)
+        } else {
+            _state.update { it.copy(message = "已经是第一章") }
         }
     }
 

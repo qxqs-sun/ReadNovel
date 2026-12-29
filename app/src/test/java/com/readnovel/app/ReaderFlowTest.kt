@@ -187,27 +187,36 @@ class ReaderFlowTest {
     }
 
     @Test
-    fun scrollModeDragsContentAndPullDownAtTopMarksBookmark() {
+    fun scrollModePullDownAtTopGoesToPreviousChapterWithoutBookmark() {
         openBookReady("scroll")
-        // At the top of the chapter, pulling down fires the bookmark gesture.
+        // At the top of the first chapter, pulling down neither adds a bookmark nor leaves the book.
         rule.onRoot().performTouchInput {
-            swipe(start = Offset(width * 0.5f, height * 0.55f), end = Offset(width * 0.5f, height * 0.95f), durationMillis = 500)
+            swipe(start = Offset(width * 0.5f, height * 0.3f), end = Offset(width * 0.5f, height * 0.85f), durationMillis = 500)
         }
-        pumpOnce()
-        waitFor(8_000) { runBlocking { app().container.libraryRepository.getBookmarksAll().any { it.bookId == bookId } } }
-        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0 })
+        repeat(4) { pumpOnce(); Thread.sleep(30) }
+        assertEquals(0, runBlocking { app().container.libraryRepository.getBookmarksAll().count { it.bookId == bookId } })
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx ?: 0 })
 
-        // Dragging the finger up scrolls the continuous text; page / chapter progress moves forward without a page-turn animation.
+        // Jump to chapter 2 from the table of contents.
+        rule.onRoot().performTouchInput { click(center) }
+        pumpOnce()
+        waitFor(5_000) { rule.onAllNodesWithText("目录").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("目录").performClick()
+        pumpOnce()
+        waitFor(5_000) { rule.onAllNodesWithText("第二章 继续").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("第二章 继续").performClick()
+        pumpOnce()
+        waitFor(10_000) { runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx == 1 } }
+        // Give the chapter-2 layout and its initial scroll position a few frames to settle.
+        repeat(6) { pumpOnce(); Thread.sleep(30) }
+
+        // Pulling down at the top of chapter 2 returns to the end of chapter 1, and still creates no bookmark.
         rule.onRoot().performTouchInput {
-            swipe(start = Offset(width * 0.5f, height * 0.94f), end = Offset(width * 0.5f, height * 0.06f), durationMillis = 600)
+            swipe(start = Offset(width * 0.5f, height * 0.3f), end = Offset(width * 0.5f, height * 0.85f), durationMillis = 500)
         }
         pumpOnce()
-        waitFor(10_000) {
-            runBlocking {
-                val p = app().container.libraryRepository.getProgress(bookId)
-                p != null && (p.chapterIdx > 0 || p.charOffset > 0)
-            }
-        }
+        waitFor(12_000) { runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx == 0 } }
+        assertEquals(0, runBlocking { app().container.libraryRepository.getBookmarksAll().count { it.bookId == bookId } })
         runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 

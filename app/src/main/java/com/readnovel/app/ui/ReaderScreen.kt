@@ -331,6 +331,7 @@ fun ReaderScreen(
                                 v.onCenterTap = { menuVisible = !menuVisible }
                                 v.onScrollPage = { page -> vm.onScrolledToPage(page) }
                                 v.onScrollEnd = { vm.onNext() }
+                                v.onScrollStart = { vm.onScrollReachStart() }
                                 v.onBookmarkSwipe = { vm.markBookmarkFromGesture() }
                                 val pg = state.paginated
                                 val geo = geometry
@@ -562,7 +563,7 @@ private fun ReaderMenuOverlay(
                     )
                     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            if (state.settings.readingMode == "scroll") "上下滚动阅读 · 章首下拉加书签"
+                            if (state.settings.readingMode == "scroll") "上下滚动阅读 · 章首下拉回上一章"
                             else "点击/左右滑动翻页 · 下滑加书签",
                             color = palette.secondary.copy(alpha = 0.75f),
                             fontSize = 11.sp,
@@ -797,7 +798,7 @@ private fun TypographySheetContent(
             onCommit = { v -> onUpdate { it.copy(autoTurnIntervalSec = v.roundToInt().toFloat()) } },
         )
         Text(
-            "上下滚动：连续拖动阅读，滚到章末继续上拉可进入下一章，章首下拉可加书签。" +
+            "上下滚动：连续拖动阅读，滚到章末继续上拉进入下一章，章首下拉（或快速下滑）回到上一章。" +
                 "左右翻页：点击/左右滑动翻页，下滑可加书签；“旧页滑出”为当前页沿阅读方向滑走，“新页覆盖”为下一页从右侧覆上来。" +
                 "自动翻页在两种方式下都可使用（翻页模式下翻一页，滚动模式下向下滚一屏）；点击屏幕中央可暂停。",
             style = MaterialTheme.typography.bodyMedium,

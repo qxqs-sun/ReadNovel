@@ -38,7 +38,9 @@ class ReaderPageView @JvmOverloads constructor(
     var onScrollPage: ((Int) -> Unit)? = null
     /** Continuous-scroll mode only: the user pulled / flung past the end of the chapter. */
     var onScrollEnd: (() -> Unit)? = null
-    /** Swipe down in paged mode, or pull down at the top of a chapter in scroll mode. */
+    /** Continuous-scroll mode only: the user pulled down / flung down at the top of the chapter (go to previous chapter). */
+    var onScrollStart: (() -> Unit)? = null
+    /** Paged mode only: swipe down marks a bookmark. Scroll mode never uses this gesture. */
     var onBookmarkSwipe: (() -> Unit)? = null
 
     private var paginated: PaginatedChapter? = null
@@ -83,10 +85,12 @@ class ReaderPageView @JvmOverloads constructor(
     private var velocityTracker: VelocityTracker? = null
     private var lastTouchY: Float = 0f
     private var dragging: Boolean = false
-    private var pullDownAccum: Float = 0f
+    private var topPullAccum: Float = 0f
     private var endPullAccum: Float = 0f
-    private var pullBookmarkFired: Boolean = false
+    private var prevChapterFired: Boolean = false
     private var endAdvanceFired: Boolean = false
+    private var flingPrevPending: Boolean = false
+    private var downAtTop: Boolean = false
 
     private val headerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
@@ -281,6 +285,7 @@ class ReaderPageView @JvmOverloads constructor(
             scroller.forceFinished(true)
             scrollAnimTargetPage = null
             flingAdvancePending = false
+            flingPrevPending = false
             scrollY = (clampedPage * slot).toFloat().coerceIn(0f, newMax.toFloat())
             currentScrollPage = clampedPage
             return
@@ -346,6 +351,9 @@ class ReaderPageView @JvmOverloads constructor(
         } else if (flingAdvancePending) {
             flingAdvancePending = false
             if (scrollY >= maxScroll - 0.5f) onScrollEnd?.invoke()
+        } else if (flingPrevPending) {
+            flingPrevPending = false
+            if (scrollY <= 0.5f) onScrollStart?.invoke()
         }
     }
 
@@ -754,15 +762,19 @@ class ReaderPageView @JvmOverloads constructor(
                     }
                 }
                 flingAdvancePending = false
+                flingPrevPending = false
                 downX[0] = event.x
                 downY[0] = event.y
                 downTime = System.currentTimeMillis()
                 lastTouchY = event.y
                 dragging = false
-                pullDownAccum = 0f
+                topPullAccum = 0f
                 endPullAccum = 0f
-                pullBookmarkFired = false
+                prevChapterFired = false
                 endAdvanceFired = false
+                // Only a gesture that starts at the very top may trigger "go to previous chapter"; scrolling back to
+                // the top from the middle of a chapter must never jump away from the reader's current position.
+                downAtTop = scrollY <= 0.5f
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
                 return true
@@ -787,18 +799,18 @@ class ReaderPageView @JvmOverloads constructor(
                         setScrollYFromUser(scrollY + dy)
                         endPullAccum = 0f
                     }
-                    pullDownAccum = 0f
+                    topPullAccum = 0f
                 } else if (dy < 0f) {
                     if (scrollY <= 0.5f) {
-                        // At the top of the chapter, pulling down marks a bookmark (same as swipe-down in paged mode).
-                        pullDownAccum += -dy
-                        if (!pullBookmarkFired && pullDownAccum > BOOKMARK_PULL_DP * density) {
-                            pullBookmarkFired = true
-                            onBookmarkSwipe?.invoke()
+                        // At the top of the chapter, pulling down goes to the previous chapter (never marks a bookmark).
+                        if (downAtTop) topPullAccum += -dy
+                        if (downAtTop && !prevChapterFired && topPullAccum > PREV_PULL_DP * density) {
+                            prevChapterFired = true
+                            onScrollStart?.invoke()
                         }
                     } else {
                         setScrollYFromUser(scrollY + dy)
-                        pullDownAccum = 0f
+                        topPullAccum = 0f
                     }
                     endPullAccum = 0f
                 }
@@ -818,6 +830,7 @@ class ReaderPageView @JvmOverloads constructor(
                 if (dragging) {
                     if (abs(vy) > FLING_MIN_VELOCITY) {
                         if (!endAdvanceFired && vy < -FLING_ADVANCE_VELOCITY) flingAdvancePending = true
+                        if (downAtTop && !prevChapterFired && vy > FLING_ADVANCE_VELOCITY && scrollY <= 0.5f) flingPrevPending = true
                         scroller.fling(0, scrollY.roundToInt().coerceIn(0, maxScroll), 0, (-vy).roundToInt(), 0, 0, 0, maxScroll)
                         postInvalidateOnAnimation()
                     }
@@ -894,8 +907,8 @@ class ReaderPageView @JvmOverloads constructor(
         private const val LOW_BATTERY_COLOR = 0xFFB3261E.toInt()
         /** Finger travel (dp) past the end of a chapter before the next chapter is requested. */
         private const val END_PULL_DP = 56f
-        /** Finger travel (dp) down from the top of a chapter before it counts as a bookmark gesture. */
-        private const val BOOKMARK_PULL_DP = 64f
+        /** Finger travel (dp) down from the top of a chapter before it jumps to the previous chapter. */
+        private const val PREV_PULL_DP = 56f
         private const val FLING_MIN_VELOCITY = 600f
         private const val FLING_ADVANCE_VELOCITY = 1900f
 

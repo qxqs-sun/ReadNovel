@@ -2,6 +2,20 @@
 
 All notable changes to ReadNovel are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-29
+
+Fixes the scroll-mode gesture conflict introduced in 1.2.0: pulling down at the top of a chapter added a bookmark, leaving no way to scroll back into the previous chapter.
+
+### Fixed
+
+- **Scroll mode**: pulling down at the top of a chapter no longer marks a bookmark. Pulling past ~56 dp, or flinging down, at the very top jumps to the end of the previous chapter; at the first chapter it shows “已经是第一章”. Only a gesture that starts at the very top may trigger it — dragging back to the top from the middle of a chapter never jumps away, so readers do not lose their place.
+- Paged mode keeps swipe-down-to-bookmark unchanged; scroll mode never invokes the bookmark gesture.
+
+### Changed
+
+- Reader menu hint in scroll mode now reads “上下滚动阅读 · 章首下拉回上一章”; the typography sheet note mentions pulling down / fast downward fling to return to the previous chapter.
+- Tests: 30 total (renamed / reworked scroll cases: `scrollModePullsDownToPreviousChapterAndPullsPastChapterEnd`, `scrollModePullDownAtTopGoesToPreviousChapterWithoutBookmark`).
+
 ## [1.2.0] - 2026-12-29
 
 Turns reading into real continuous scrolling, makes the page-turn direction adjustable, and turns the vertical swipe into a bookmark gesture.
@@ -99,6 +113,7 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 - TXT Big5 encoding and manual chapter-rule editing are not exposed in the v1.0 UI.
 
 [1.2.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.0
+[1.2.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.1
 [1.1.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.1
 [1.1.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.0
 [1.0.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.0.0

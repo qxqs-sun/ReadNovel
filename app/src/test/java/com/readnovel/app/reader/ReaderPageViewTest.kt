@@ -27,7 +27,7 @@ import java.time.Duration
 /**
  * Drives ReaderPageView without Compose: header / battery / auto-turn / cover-animation drawing,
  * paged touch gestures (horizontal swipe, swipe-down bookmark, tap zones) and the continuous
- * scroll mode (drag scrolling, pull-down bookmark at chapter top, pull-up chapter end).
+ * scroll mode (drag scrolling, pull-down at chapter top to go to the previous chapter, pull-up chapter end).
  * Graphics are Robolectric's legacy stubs (no pixels asserted), so this catches crashes and state regressions.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -225,7 +225,7 @@ class ReaderPageViewTest {
     }
 
     @Test
-    fun scrollModeDragsPullDownBookmarkAndPullsPastChapterEnd() {
+    fun scrollModePullsDownToPreviousChapterAndPullsPastChapterEnd() {
         val palette = Palettes.byId("paper")
         val geo = PageGeometryFactory.compute(width, height, 2f, 20f, 16f)
         val style = ReaderStyle()
@@ -236,9 +236,11 @@ class ReaderPageViewTest {
         val (view, canvas) = newView()
         val reportedPages = ArrayList<Int>()
         var endCount = 0
+        var startCount = 0
         var bookmarkCount = 0
         view.onScrollPage = { reportedPages.add(it) }
         view.onScrollEnd = { endCount++ }
+        view.onScrollStart = { startCount++ }
         view.onBookmarkSwipe = { bookmarkCount++ }
         view.setPage(
             paginated = layout, pageIndex = 0, geometry = geo, style = style, palette = palette,
@@ -247,10 +249,12 @@ class ReaderPageViewTest {
         )
         view.draw(canvas)
 
-        // At the top of the chapter, pulling down past ~64 dp fires the bookmark gesture once per gesture.
+        // At the top of a chapter, pulling down past ~56 dp requests the previous chapter once; it never marks a bookmark.
         drag(view, 360f, 300f, 560f, steps = 6)
-        assertEquals(1, bookmarkCount)
+        assertEquals(1, startCount)
+        assertEquals(0, bookmarkCount)
         view.draw(canvas)
+
         // Scroll down exactly one page height: page 1 is reported and the scrolled content redraws.
         val upFrom = height - 80f
         val upTo = upFrom - slot
@@ -258,15 +262,23 @@ class ReaderPageViewTest {
         view.draw(canvas)
         assertEquals(listOf(1), reportedPages)
         assertEquals("scrolling exactly one page must not request the next chapter", 0, endCount)
-        assertEquals(1, bookmarkCount)
+        assertEquals(1, startCount)
+
+        // Dragging back down to the top from the middle of the chapter (and past it) must not jump to the previous
+        // chapter: only a gesture that starts at the very top is allowed to.
+        drag(view, 360f, 80f, height - 40f, steps = 24, stepMs = 30L)
+        view.draw(canvas)
+        assertEquals("dragging back to the top from mid-chapter must not trigger the previous chapter", 1, startCount)
+        assertEquals(0, bookmarkCount)
 
         // Keep dragging up until the end of the chapter; pulling past the end requests the next chapter once.
-        repeat(12) {
+        repeat(14) {
             if (endCount > 0) return@repeat
             drag(view, 360f, height - 60f, 60f, steps = 12, stepMs = 40L)
         }
         assertEquals(1, endCount)
         view.draw(canvas)
-        assertEquals("scrolling up must never fire the bookmark gesture", 1, bookmarkCount)
+        assertEquals("scroll mode never fires the paged bookmark gesture", 0, bookmarkCount)
+        assertEquals(1, startCount)
     }
 }
