@@ -5,6 +5,7 @@
 ReadNovel 是一个完全离线的本地电子书阅读器：导入你自己的 TXT / EPUB，安静地读。没有广告、没有账号、没有推荐、没有统计 SDK；**Release APK 不声明任何权限，也没有联网能力**。
 
 - 技术方案：[docs/技术方案.md](docs/技术方案.md)
+- 源码仓库：[github.com/qxqs-sun/ReadNovel](https://github.com/qxqs-sun/ReadNovel)
 - v1.0 实现说明：[docs/v1.0-实现说明.md](docs/v1.0-实现说明.md)
 - v1.1 实现说明：[docs/v1.1-实现说明.md](docs/v1.1-实现说明.md)
 - PHJ110 真机验收清单：[docs/PHJ110-验收清单.md](docs/PHJ110-验收清单.md)
@@ -96,6 +97,9 @@ exportedComponents=2, APK=2080601 bytes, no forbidden SDKs/native libs
 环境：JDK 17、Android SDK Platform 36、Build-Tools 36.0.0。Gradle Wrapper 已附带（`gradle-wrapper.properties` 指向腾讯镜像并带 SHA-256 校验；如网络可直连官方源可自行替换）。
 
 ```bash
+git clone https://github.com/qxqs-sun/ReadNovel.git
+cd ReadNovel
+
 # 1. 安装 SDK 组件（若尚未安装）
 sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
 

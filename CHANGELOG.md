@@ -55,5 +55,5 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 - EPUB table layout is linearized, ruby annotations are omitted, in-body hyperlinks are inactive, and nested TOC levels are flattened in v1.0.
 - TXT Big5 encoding and manual chapter-rule editing are not exposed in the v1.0 UI.
 
-[1.1.0]: https://github.com/your-org/readnovel/releases/tag/v1.1.0
-[1.0.0]: https://github.com/your-org/readnovel/releases/tag/v1.0.0
+[1.1.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.0
+[1.0.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.0.0
