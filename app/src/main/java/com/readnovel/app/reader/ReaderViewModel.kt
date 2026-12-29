@@ -1,0 +1,474 @@
+package com.readnovel.app.reader
+
+import android.content.res.Resources
+import android.util.TypedValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.CreationExtras
+import com.readnovel.app.AppContainer
+import com.readnovel.app.core.model.ChapterIr
+import com.readnovel.app.core.model.Palettes
+import com.readnovel.app.core.model.ReadingSettings
+import com.readnovel.app.core.model.ThemePalette
+import com.readnovel.app.core.util.TextUtil
+import com.readnovel.app.data.db.BookEntity
+import com.readnovel.app.data.db.BookmarkEntity
+import com.readnovel.app.data.db.ChapterEntity
+import com.readnovel.app.data.db.ProgressEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+data class TextHighlight(
+    val chapterIdx: Int,
+    val start: Int,
+    val end: Int,
+)
+
+data class ReaderUiState(
+    val loading: Boolean = true,
+    val book: BookEntity? = null,
+    val chapters: List<ChapterEntity> = emptyList(),
+    val settings: ReadingSettings = ReadingSettings(),
+    val palette: ThemePalette = Palettes.byId("paper"),
+    val chapterIdx: Int = 0,
+    val paginated: PaginatedChapter? = null,
+    val pageIdx: Int = 0,
+    val percent: Float = 0f,
+    val bookmarks: List<BookmarkEntity> = emptyList(),
+    val error: String? = null,
+    val layoutError: String? = null,
+    val message: String? = null,
+    val highlight: TextHighlight? = null,
+)
+
+data class SearchUiState(
+    val query: String = "",
+    val searching: Boolean = false,
+    val results: List<com.readnovel.app.core.model.SearchHit>? = null,
+    val failed: Boolean = false,
+)
+
+class ReaderViewModel(
+    private val container: AppContainer,
+    private val bookId: String,
+) : ViewModel() {
+    private val repo = container.libraryRepository
+    private val settingsRepo = container.settingsRepository
+    private val fontManager = container.fontManager
+    private val resources: Resources = container.appContext.resources
+
+    private val _state = MutableStateFlow(ReaderUiState())
+    val state: StateFlow<ReaderUiState> = _state.asStateFlow()
+
+    private val _searchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+    private var searchJob: Job? = null
+
+    private var viewportW = 0
+    private var viewportH = 0
+    private var density = 0f
+    private var initialized = false
+    private var pendingChapter = 0
+    private var pendingOffset = 0
+    private var pendingHighlight: TextHighlight? = null
+    private var generation = 0
+    private var layoutJob: Job? = null
+    private var currentIr: ChapterIr? = null
+    private var pendingProgress: ProgressEntity? = null
+    private var saveJob: Job? = null
+
+    init {
+        viewModelScope.launch { loadInitial() }
+        viewModelScope.launch {
+            settingsRepo.settings.collect { newSettings -> onSettingsChanged(newSettings) }
+        }
+        viewModelScope.launch {
+            repo.observeBookmarks(bookId).collect { marks ->
+                _state.update { it.copy(bookmarks = marks) }
+            }
+        }
+    }
+
+    private suspend fun loadInitial() {
+        try {
+            val book = repo.getBook(bookId)
+            if (book == null) {
+                _state.update { it.copy(loading = false, error = "书籍不存在") }
+                return
+            }
+            if (book.isPlaceholder) {
+                _state.update { it.copy(loading = false, error = "请先重新导入原书文件，再继续阅读") }
+                return
+            }
+            val chapters = repo.getChapters(bookId)
+            if (chapters.isEmpty()) {
+                _state.update { it.copy(loading = false, error = "没有可阅读的章节，请重新导入") }
+                return
+            }
+            val progress = repo.getProgress(bookId)
+            val chIdx = (progress?.chapterIdx ?: 0).coerceIn(0, chapters.lastIndex)
+            val off = (progress?.charOffset ?: 0).coerceAtLeast(0)
+            pendingChapter = chIdx
+            pendingOffset = off
+            val settings = settingsRepo.current()
+            initialized = true
+            _state.update {
+                it.copy(
+                    loading = false,
+                    book = book,
+                    chapters = chapters,
+                    settings = settings,
+                    palette = Palettes.byId(settings.themeId),
+                    chapterIdx = chIdx,
+                    error = null,
+                )
+            }
+            repo.touchOpened(bookId)
+            maybeStartLayout()
+        } catch (e: Exception) {
+            _state.update { it.copy(loading = false, error = e.message ?: "加载书籍失败") }
+        }
+    }
+
+    private fun onSettingsChanged(newSettings: ReadingSettings) {
+        if (!initialized) return
+        val oldState = _state.value
+        if (newSettings == oldState.settings) return
+        val hadPages = oldState.paginated != null
+        val targetChapter = if (hadPages) oldState.chapterIdx else pendingChapter
+        val targetOffset = if (hadPages) currentPageStartOffset(oldState) else pendingOffset
+        // Drop the old layout immediately: its StaticLayouts were measured with the previous font metrics/colours.
+        _state.update {
+            it.copy(
+                settings = newSettings,
+                palette = Palettes.byId(newSettings.themeId),
+                paginated = null,
+                layoutError = null,
+            )
+        }
+        requestLayoutAt(targetChapter, targetOffset)
+    }
+
+    fun onViewport(widthPx: Int, heightPx: Int, densityValue: Float) {
+        if (widthPx <= 0 || heightPx <= 0) return
+        if (widthPx == viewportW && heightPx == viewportH && densityValue == density) return
+        val hadViewport = viewportW > 0
+        val oldState = _state.value
+        val hadPages = oldState.paginated != null
+        val targetChapter = if (hadPages) oldState.chapterIdx else pendingChapter
+        val targetOffset = if (hadPages) currentPageStartOffset(oldState) else pendingOffset
+        viewportW = widthPx
+        viewportH = heightPx
+        density = densityValue
+        if (!initialized) return
+        if (hadViewport && hadPages) {
+            // Page geometry changed; clear the stale layout until the re-layout completes.
+            _state.update { it.copy(paginated = null) }
+        }
+        requestLayoutAt(targetChapter, targetOffset)
+    }
+
+    private fun currentPageStartOffset(s: ReaderUiState): Int {
+        val pg = s.paginated ?: return pendingOffset
+        val page = pg.pages.getOrNull(s.pageIdx.coerceIn(0, pg.pages.lastIndex.coerceAtLeast(0)))
+        return page?.startOffset ?: pendingOffset
+    }
+
+    private fun maybeStartLayout() {
+        if (!initialized || viewportW <= 0 || viewportH <= 0) return
+        requestLayoutAt(pendingChapter, pendingOffset)
+    }
+
+    private fun requestLayoutAt(chapterIdx: Int, offset: Int, highlight: TextHighlight? = null) {
+        val s = _state.value
+        if (s.chapters.isEmpty()) return
+        val ch = chapterIdx.coerceIn(0, s.chapters.lastIndex)
+        pendingChapter = ch
+        pendingOffset = offset.coerceAtLeast(0)
+        pendingHighlight = highlight
+        if (viewportW <= 0 || viewportH <= 0) return
+        val gen = ++generation
+        layoutJob?.cancel()
+        layoutJob = viewModelScope.launch {
+            performLayout(gen, ch, pendingOffset)
+        }
+    }
+
+    private suspend fun performLayout(gen: Int, chapterIdx: Int, targetOffset: Int) {
+        val snapshot = _state.value
+        val meta = snapshot.chapters.getOrNull(chapterIdx) ?: return
+        val settings = snapshot.settings
+        val palette = Palettes.byId(settings.themeId)
+        try {
+            val ir = repo.loadChapter(bookId, chapterIdx)
+            val geometry = PageGeometryFactory.compute(
+                viewportW, viewportH, density, settings.marginHorizontalDp, settings.marginVerticalDp,
+            )
+            val style = buildStyle(settings, palette, density)
+            val paginated = withContext(Dispatchers.Default) {
+                PaginationEngine.paginate(
+                    chapterIdx = chapterIdx,
+                    chapter = ir,
+                    assetsDir = repo.assetsDir(bookId),
+                    geometry = geometry,
+                    style = style,
+                    defaultIndentPx = settings.firstLineIndentEm * style.fontSizePx,
+                )
+            }
+            if (gen != generation) return
+            val clampedOffset = targetOffset.coerceIn(0, ir.charLen)
+            val pageIdx = findPageForOffset(paginated, clampedOffset)
+            val appliedHighlight = pendingHighlight?.takeIf { it.chapterIdx == chapterIdx }?.let {
+                val s = it.start.coerceIn(0, ir.charLen)
+                TextHighlight(chapterIdx, s, it.end.coerceIn(s, ir.charLen))
+            }
+            pendingHighlight = null
+            currentIr = ir
+            _state.update {
+                it.copy(
+                    chapterIdx = chapterIdx,
+                    paginated = paginated,
+                    pageIdx = pageIdx,
+                    layoutError = null,
+                    highlight = appliedHighlight,
+                )
+            }
+            afterPageChanged()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            if (gen == generation) {
+                _state.update { it.copy(layoutError = e.message ?: "本章排版失败") }
+            }
+        }
+    }
+
+    private fun buildStyle(settings: ReadingSettings, palette: ThemePalette, densityValue: Float): ReaderStyle =
+        buildReaderStyle(settings, palette, resources, fontManager)
+
+    private fun afterPageChanged() {
+        val s = _state.value
+        val pg = s.paginated ?: return
+        val page = pg.pages.getOrNull(s.pageIdx) ?: return
+        val meta = s.chapters.getOrNull(s.chapterIdx) ?: return
+        val total = (s.book?.totalChars ?: 1).coerceAtLeast(1)
+        // +1 accounts for the paragraph separator that follows the last character of a page, so the
+        // last page of the last chapter reaches exactly 100%. Clamp at the chapter end for empty chapters.
+        val absEnd = (meta.charStart + page.endOffset + 1).coerceAtMost(meta.charStart + meta.charLen).coerceAtMost(total)
+        val percent = (absEnd.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        _state.update { it.copy(percent = percent) }
+        scheduleProgressSave(meta, page.startOffset, percent)
+    }
+
+    private fun scheduleProgressSave(meta: ChapterEntity, offset: Int, percent: Float) {
+        val ir = currentIr ?: return
+        val excerpt = TextUtil.excerptBefore(ir.plainText, offset)
+        val entity = ProgressEntity(
+            bookId = bookId,
+            chapterIdx = meta.idx,
+            charOffset = offset,
+            excerpt = excerpt,
+            percent = percent,
+            updatedAt = System.currentTimeMillis(),
+        )
+        pendingProgress = entity
+        saveJob?.cancel()
+        saveJob = viewModelScope.launch {
+            delay(220)
+            persistPending(entity)
+        }
+    }
+
+    private suspend fun persistPending(expected: ProgressEntity? = pendingProgress) {
+        val p = expected ?: return
+        try {
+            repo.upsertProgress(p)
+            if (pendingProgress === p || pendingProgress == p) pendingProgress = null
+        } catch (_: Exception) {
+            // Keep pendingProgress so it can be retried on flush.
+        }
+    }
+
+    /** Writes the latest progress immediately (safe to call from lifecycle callbacks and onCleared). */
+    fun flushProgress() {
+        val p = pendingProgress ?: return
+        container.appScope.launch { persistPending(p) }
+    }
+
+    fun onNext() {
+        val s = _state.value
+        val pg = s.paginated ?: return
+        if (s.layoutError != null) {
+            requestLayoutAt(s.chapterIdx, currentPageStartOffset(s))
+            return
+        }
+        if (s.pageIdx + 1 < pg.pageCount) {
+            _state.update { it.copy(pageIdx = it.pageIdx + 1, layoutError = null, highlight = null) }
+            afterPageChanged()
+        } else if (s.chapterIdx + 1 < s.chapters.size) {
+            requestLayoutAt(s.chapterIdx + 1, 0)
+        } else {
+            _state.update { it.copy(message = "已读到全书末尾") }
+        }
+    }
+
+    fun onPrev() {
+        val s = _state.value
+        val pg = s.paginated ?: return
+        if (s.layoutError != null) {
+            requestLayoutAt(s.chapterIdx, currentPageStartOffset(s))
+            return
+        }
+        if (s.pageIdx > 0) {
+            _state.update { it.copy(pageIdx = (it.pageIdx - 1).coerceAtLeast(0), layoutError = null, highlight = null) }
+            afterPageChanged()
+        } else if (s.chapterIdx > 0) {
+            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE)
+        } else {
+            _state.update { it.copy(message = "已经是第一页") }
+        }
+    }
+
+    fun jumpToChapter(chapterIdx: Int) {
+        requestLayoutAt(chapterIdx, 0, highlight = null)
+    }
+
+    fun jumpToOffset(chapterIdx: Int, offset: Int, highlightLength: Int = 0) {
+        val s = _state.value
+        val pg = s.paginated
+        val hl = if (highlightLength > 0) TextHighlight(chapterIdx, offset.coerceAtLeast(0), offset.coerceAtLeast(0) + highlightLength) else null
+        if (pg != null && s.chapterIdx == chapterIdx && s.chapters.getOrNull(chapterIdx) != null) {
+            val pageIdx = findPageForOffset(pg, offset.coerceAtLeast(0))
+            _state.update { it.copy(pageIdx = pageIdx, highlight = hl) }
+            afterPageChanged()
+        } else {
+            requestLayoutAt(chapterIdx, offset, highlight = hl)
+        }
+    }
+
+    fun jumpToPercent(percent: Float) {
+        val s = _state.value
+        val book = s.book ?: return
+        val chapters = s.chapters
+        if (chapters.isEmpty()) return
+        val total = (book.totalChars.coerceAtLeast(1)).toFloat()
+        val target = (percent.coerceIn(0f, 1f) * total).toInt().coerceIn(0, (book.totalChars - 1).coerceAtLeast(0))
+        var idx = chapters.lastIndex
+        for (i in chapters.indices) {
+            val c = chapters[i]
+            if (target < c.charStart + c.charLen || i == chapters.lastIndex) {
+                idx = i
+                break
+            }
+        }
+        val meta = chapters[idx]
+        val offset = (target - meta.charStart).coerceIn(0, meta.charLen.coerceAtLeast(0))
+        jumpToOffset(idx, offset)
+    }
+
+    fun currentPageContainsBookmark(s: ReaderUiState = _state.value): Boolean {
+        val pg = s.paginated ?: return false
+        val page = pg.pages.getOrNull(s.pageIdx) ?: return false
+        return s.bookmarks.any { it.chapterIdx == s.chapterIdx && it.charOffset >= page.startOffset && it.charOffset <= page.endOffset }
+    }
+
+    fun toggleBookmark() {
+        val s = _state.value
+        val book = s.book ?: return
+        val pg = s.paginated ?: return
+        val page = pg.pages.getOrNull(s.pageIdx) ?: return
+        val meta = s.chapters.getOrNull(s.chapterIdx) ?: return
+        val existing = s.bookmarks.filter { it.chapterIdx == s.chapterIdx && it.charOffset >= page.startOffset && it.charOffset <= page.endOffset }
+        viewModelScope.launch {
+            if (existing.isNotEmpty()) {
+                existing.forEach { repo.removeBookmark(it.id) }
+                _state.update { it.copy(message = "已移除书签") }
+            } else {
+                val excerpt = TextUtil.excerptBefore(currentIr?.plainText.orEmpty(), page.startOffset)
+                repo.addBookmark(book, s.chapterIdx, meta.title, page.startOffset, excerpt.ifBlank { meta.title })
+                _state.update { it.copy(message = "已添加书签") }
+            }
+        }
+    }
+
+    fun removeBookmark(id: String) {
+        viewModelScope.launch { repo.removeBookmark(id) }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchState.value = SearchUiState(query = query)
+        searchJob?.cancel()
+        val q = query.trim()
+        if (q.isEmpty()) return
+        searchJob = viewModelScope.launch {
+            delay(240)
+            _searchState.update { if (it.query == query) it.copy(searching = true) else it }
+            val hits: List<com.readnovel.app.core.model.SearchHit>? = try {
+                withContext(Dispatchers.IO) { repo.searchBook(bookId, q, 100) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
+            }
+            if (_searchState.value.query == query) {
+                _searchState.update { it.copy(searching = false, results = hits, failed = hits == null) }
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        searchJob = null
+        _searchState.value = SearchUiState()
+    }
+
+    fun updateSettings(transform: (ReadingSettings) -> ReadingSettings) {
+        viewModelScope.launch { settingsRepo.update(transform) }
+    }
+
+    fun retryLayout() {
+        requestLayoutAt(pendingChapter, pendingOffset)
+    }
+
+    fun consumeMessage() {
+        _state.update { it.copy(message = null) }
+    }
+
+    fun pageTextForAccessibility(s: ReaderUiState = _state.value): String {
+        val pg = s.paginated ?: return ""
+        val page = pg.pages.getOrNull(s.pageIdx) ?: return ""
+        val ir = currentIr ?: return ""
+        val start = page.startOffset.coerceIn(0, ir.plainText.length)
+        val end = page.endOffset.coerceIn(start, ir.plainText.length)
+        return ir.plainText.substring(start, end).replace(TextUtil.IMAGE_PLACEHOLDER, ' ').replace('\n', ' ')
+    }
+
+    override fun onCleared() {
+        flushProgress()
+        super.onCleared()
+    }
+
+    companion object {
+        fun factory(container: AppContainer, bookId: String): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T =
+                    ReaderViewModel(container, bookId) as T
+
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                    ReaderViewModel(container, bookId) as T
+            }
+    }
+}

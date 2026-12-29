@@ -1,0 +1,23 @@
+# Normalize line endings for source control.
+* text=auto eol=lf
+
+# Windows scripts must keep CRLF to run under cmd.exe.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Gradle wrapper script must stay LF so it runs on Linux/macOS/CI.
+gradlew text eol=lf
+
+# Binaries.
+*.jar binary
+*.apk binary
+*.aab binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ttf binary
+*.otf binary
+*.ttc binary
+*.keystore binary
+*.jks binary

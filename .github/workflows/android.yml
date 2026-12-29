@@ -1,0 +1,41 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Unit tests (JVM + Robolectric + Compose)
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Pure release gate
+        run: ./gradlew :app:verifyPureRelease --stacktrace
+
+      - name: Upload reports and release APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: readnovel-reports-and-apk
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+            app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore
