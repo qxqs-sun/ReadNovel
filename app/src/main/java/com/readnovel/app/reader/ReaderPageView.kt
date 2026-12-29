@@ -5,16 +5,18 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.text.TextPaint
 import android.text.TextUtils
 import android.util.AttributeSet
 import android.util.LruCache
 import android.view.View
-import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import androidx.compose.ui.graphics.toArgb
 import com.readnovel.app.core.model.ThemePalette
 import java.util.concurrent.Executors
@@ -35,7 +37,6 @@ class ReaderPageView @JvmOverloads constructor(
     private var style: ReaderStyle = ReaderStyle()
     private var palette: ThemePalette? = null
     private var headerTitle: String = ""
-    private var headerShown: String = ""
     private var footerLeft: String = ""
     private var footerRight: String = ""
     private var clockText: String = ""
@@ -45,6 +46,8 @@ class ReaderPageView @JvmOverloads constructor(
     private var autoTurnActive: Boolean = false
     private var autoTurnRemainingMs: Long = 0L
     private var autoTurnTotalMs: Long = 0L
+    private var batteryPercent: Int = -1
+    private var batteryCharging: Boolean = false
 
     // Cover animation state.
     private var animOld: PaginatedChapter? = null
@@ -68,6 +71,12 @@ class ReaderPageView @JvmOverloads constructor(
     private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val autoTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val autoBarPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pageBgPaint = Paint()
+    private val scrimPaint = Paint()
+    private val edgeShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val batteryFramePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val batteryFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val batteryBoltPath = Path()
     private val rect = RectF()
     private val path = Path()
     private var density = resources.displayMetrics.density
@@ -76,6 +85,9 @@ class ReaderPageView @JvmOverloads constructor(
     private val downY = FloatArray(1)
     private var downTime = 0L
     private val touchSlop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+
+    // Gentle deceleration: the page leaves quickly and settles softly instead of stopping abruptly.
+    private val pageTurnInterpolator = PathInterpolator(0.22f, 0.61f, 0.36f, 1f)
 
     fun setPage(
         paginated: PaginatedChapter?,
@@ -94,6 +106,8 @@ class ReaderPageView @JvmOverloads constructor(
         autoTurnActive: Boolean = false,
         autoTurnRemainingMs: Long = 0L,
         autoTurnTotalMs: Long = 0L,
+        batteryPercent: Int = -1,
+        batteryCharging: Boolean = false,
     ) {
         density = geometry.density
         this.warmth = warmth.coerceIn(0f, 0.3f)
@@ -101,6 +115,8 @@ class ReaderPageView @JvmOverloads constructor(
         this.autoTurnActive = autoTurnActive && autoTurnTotalMs > 0L
         this.autoTurnRemainingMs = autoTurnRemainingMs.coerceAtLeast(0L)
         this.autoTurnTotalMs = autoTurnTotalMs.coerceAtLeast(0L)
+        this.batteryPercent = batteryPercent
+        this.batteryCharging = batteryCharging
         highlightPaint.color = palette.accent.copy(alpha = 0.30f).toArgb()
         val oldPaginated = this.paginated
         val oldIndex = this.pageIndex
@@ -113,14 +129,14 @@ class ReaderPageView @JvmOverloads constructor(
             animator?.cancel()
             animOld = oldPaginated
             animOldPage = oldIndex
-            animOldHeader = headerShown
+            animOldHeader = headerTitle
             animOldFooterRight = footerRight
             animOldGeometry = oldGeometry
             animForward = pageIndex > oldIndex
             animProgress = 0f
             animator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 160L
-                interpolator = DecelerateInterpolator()
+                duration = ANIM_DURATION_MS
+                interpolator = pageTurnInterpolator
                 addUpdateListener {
                     animProgress = it.animatedValue as Float
                     invalidate()
@@ -163,10 +179,11 @@ class ReaderPageView @JvmOverloads constructor(
         footerPaint.textSize = 11.5f * density
         footerPaint.color = palette.secondary.toArgb()
         placeholderPaint.color = palette.text.copy(alpha = 0.08f).toArgb()
-        val availableHeader = geometry.contentWidth * 0.68f
-        headerShown = if (headerTitle.isBlank()) "" else TextUtils.ellipsize(headerTitle, headerPaint, availableHeader, TextUtils.TruncateAt.END).toString()
         contentDescription = if (paginated != null && pageCount > 0) {
-            "第 ${pageIndex + 1} 页，共 $pageCount 页。" + (if (this.autoTurnActive) "自动翻页中。" else "") + accessibilityPageText.take(1800)
+            val battery = if (this.batteryPercent in 0..100) {
+                "电量 ${this.batteryPercent}%" + (if (this.batteryCharging) "（充电中）" else "") + "。"
+            } else ""
+            "第 ${pageIndex + 1} 页，共 $pageCount 页。" + battery + (if (this.autoTurnActive) "自动翻页中。" else "") + accessibilityPageText.take(1800)
         } else ""
         if (indexChanged || oldGeometry != geometry || canAnimate) {
             invalidate()
@@ -193,25 +210,102 @@ class ReaderPageView @JvmOverloads constructor(
         val old = animOld
         val oldGeo = animOldGeometry
         if (old != null && oldGeo != null && animProgress < 1f) {
+            val p = animProgress.coerceIn(0f, 1f)
+            // The page being covered (or uncovered) darkens slightly, as if a fresh sheet is laid over it.
+            val scrimAlpha = (0.14f * p * 255f).roundToInt().coerceIn(0, 255)
             if (animForward) {
+                // Previous page underneath, dimmed; the new page slides in from the right with a soft shadow.
                 drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
-                canvas.save()
-                canvas.translate(geo.widthPx * (1f - animProgress), 0f)
-                drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight, true)
-                canvas.restore()
+                scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
+                canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
+                val offsetX = geo.widthPx * (1f - p)
+                drawCoverEdgeShadow(canvas, offsetX, p, geo.widthPx, geo.heightPx)
+                val save = canvas.save()
+                canvas.translate(offsetX, 0f)
+                drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+                canvas.restoreToCount(save)
             } else {
-                drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight, true)
-                canvas.save()
-                canvas.translate(geo.widthPx * animProgress, 0f)
+                // New page underneath, dimmed; the old page slides away to the right, still casting a shadow.
+                drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
+                scrimPaint.color = android.graphics.Color.argb(scrimAlpha, 0, 0, 0)
+                canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), scrimPaint)
+                val offsetX = geo.widthPx * p
+                drawCoverEdgeShadow(canvas, offsetX, p, geo.widthPx, geo.heightPx)
+                val save = canvas.save()
+                canvas.translate(offsetX, 0f)
                 drawPage(canvas, old, animOldPage, oldGeo, style, pal, animOldHeader, animOldFooterRight, clockText, false, null, false)
-                canvas.restore()
+                canvas.restoreToCount(save)
             }
         } else {
-            drawPage(canvas, pg, pageIndex, geo, style, pal, headerShown, footerRight, clockText, bookmarked, highlight, true)
+            drawPage(canvas, pg, pageIndex, geo, style, pal, headerTitle, footerRight, clockText, bookmarked, highlight, true)
         }
         if (warmth > 0f) {
             canvas.drawColor(android.graphics.Color.argb((warmth * 255f).roundToInt(), 255, 171, 64))
         }
+    }
+
+    /**
+     * Soft gradient cast by the leading edge of the sliding page onto the static page underneath.
+     * [edgeX] is the left edge of the moving page; the shadow extends to its left.
+     */
+    private fun drawCoverEdgeShadow(canvas: Canvas, edgeX: Float, progress: Float, widthPx: Int, heightPx: Int) {
+        val shadowW = 18f * density
+        val end = edgeX.coerceAtMost(widthPx.toFloat())
+        val start = (end - shadowW).coerceAtLeast(0f)
+        if (end - start < 0.5f) return
+        val strength = (0.34f * progress.coerceIn(0f, 1f))
+        val mid = android.graphics.Color.argb((strength * 0.42f * 255f).roundToInt(), 0, 0, 0)
+        val edge = android.graphics.Color.argb((strength * 255f).roundToInt(), 0, 0, 0)
+        edgeShadowPaint.shader = LinearGradient(start, 0f, end, 0f, intArrayOf(0x00000000, mid, edge), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
+        canvas.drawRect(start, 0f, end, heightPx.toFloat(), edgeShadowPaint)
+        edgeShadowPaint.shader = null
+    }
+
+    /** Draws a small battery glyph; fill level reflects [percent], a bolt overlays it while charging. */
+    private fun drawBatteryIcon(canvas: Canvas, x: Float, top: Float, w: Float, h: Float, color: Int, percent: Int, charging: Boolean) {
+        val stroke = 1.15f * density
+        val bodyW = w - 2.2f * density
+        batteryFramePaint.style = Paint.Style.STROKE
+        batteryFramePaint.strokeWidth = stroke
+        batteryFramePaint.color = color
+        rect.set(x + stroke / 2f, top + stroke / 2f, x + bodyW - stroke / 2f, top + h - stroke / 2f)
+        canvas.drawRoundRect(rect, 2f * density, 2f * density, batteryFramePaint)
+        // Terminal cap on the right.
+        batteryFillPaint.color = color
+        rect.set(x + bodyW + 0.3f * density, top + h * 0.3f, x + w, top + h * 0.7f)
+        canvas.drawRoundRect(rect, 0.9f * density, 0.9f * density, batteryFillPaint)
+        // Charge level.
+        val inset = stroke + 1.2f * density
+        val maxFillW = bodyW - inset * 2f
+        val fillW = maxFillW * percent.coerceIn(0, 100) / 100f
+        if (fillW > 0.6f) {
+            batteryFillPaint.color = if (charging) (color and 0x00FFFFFF) or (0x59000000) else color
+            rect.set(x + inset, top + inset, x + inset + maxOf(fillW, 1.5f * density), top + h - inset)
+            canvas.drawRoundRect(rect, 0.8f * density, 0.8f * density, batteryFillPaint)
+        }
+        if (charging) {
+            val cx = x + stroke + (bodyW - stroke * 2f) * 0.5f
+            val cy = top + h * 0.5f
+            val bw = bodyW * 0.3f
+            val bh = h * 0.38f
+            batteryBoltPath.reset()
+            batteryBoltPath.moveTo(cx + bw * 0.15f, cy - bh)
+            batteryBoltPath.lineTo(cx - bw * 0.6f, cy + bh * 0.1f)
+            batteryBoltPath.lineTo(cx - bw * 0.05f, cy + bh * 0.1f)
+            batteryBoltPath.lineTo(cx - bw * 0.2f, cy + bh)
+            batteryBoltPath.lineTo(cx + bw * 0.6f, cy - bh * 0.12f)
+            batteryBoltPath.lineTo(cx + bw * 0.05f, cy - bh * 0.12f)
+            batteryBoltPath.close()
+            batteryFillPaint.color = color
+            canvas.drawPath(batteryBoltPath, batteryFillPaint)
+        }
+    }
+
+    private fun headerRightColor(pal: ThemePalette, autoActive: Boolean): Int = when {
+        autoActive -> pal.accent.toArgb()
+        batteryPercent in 0..15 && !batteryCharging -> LOW_BATTERY_COLOR
+        batteryPercent in 0..100 && batteryCharging -> pal.accent.toArgb()
+        else -> pal.secondary.toArgb()
     }
 
     private fun drawPage(
@@ -230,17 +324,36 @@ class ReaderPageView @JvmOverloads constructor(
     ) {
         if (pg.pages.isEmpty()) return
         val page = pg.pages[index.coerceIn(0, pg.pages.size - 1)]
-        // Background first so sliding pages cover what is underneath.
-        canvas.drawColor(pal.bg.toArgb())
+        // Fill only this page's own rectangle so a translated page never erases the page beneath it.
+        pageBgPaint.color = pal.bg.toArgb()
+        canvas.drawRect(0f, 0f, geo.widthPx.toFloat(), geo.heightPx.toFloat(), pageBgPaint)
         val right = (geo.contentLeft + geo.contentWidth).toFloat()
         val autoActive = isCurrentPage && autoTurnActive && autoTurnTotalMs > 0L
-        // Header
-        headerPaint.color = pal.secondary.toArgb()
-        canvas.drawText(header, geo.contentLeft.toFloat(), geo.headerBaselinePx, headerPaint)
-        val headerRight = if (autoActive) "自动翻页 ${((autoTurnRemainingMs + 999L) / 1000L)}s" else clock
-        if (autoActive) headerPaint.color = pal.accent.toArgb()
-        val clockWidth = headerPaint.measureText(headerRight)
-        canvas.drawText(headerRight, right - clockWidth, geo.headerBaselinePx, headerPaint)
+        // Header: draw the right-hand group first (clock / auto-turn + battery), then fit the title into what is left.
+        val rightLabel = if (autoActive) "自动翻页 ${((autoTurnRemainingMs + 999L) / 1000L)}s" else clock
+        val rightColor = headerRightColor(pal, autoActive)
+        headerPaint.color = rightColor
+        val rightLabelW = headerPaint.measureText(rightLabel)
+        canvas.drawText(rightLabel, right - rightLabelW, geo.headerBaselinePx, headerPaint)
+        var rightStart = right - rightLabelW
+        if (batteryPercent in 0..100) {
+            val pctText = "$batteryPercent%"
+            headerPaint.color = rightColor
+            val pctW = headerPaint.measureText(pctText)
+            val pctX = rightStart - 9f * density - pctW
+            canvas.drawText(pctText, pctX, geo.headerBaselinePx, headerPaint)
+            val iconW = 17f * density
+            val iconH = 8.6f * density
+            val iconX = pctX - 4f * density - iconW
+            drawBatteryIcon(canvas, iconX, geo.headerBaselinePx - iconH - 1.2f * density, iconW, iconH, rightColor, batteryPercent, batteryCharging)
+            rightStart = iconX
+        }
+        val titleAvail = rightStart - 8f * density - geo.contentLeft.toFloat()
+        if (header.isNotEmpty() && titleAvail > 10f) {
+            headerPaint.color = pal.secondary.toArgb()
+            val shown = TextUtils.ellipsize(header, headerPaint, titleAvail, TextUtils.TruncateAt.END)
+            canvas.drawText(shown.toString(), geo.contentLeft.toFloat(), geo.headerBaselinePx, headerPaint)
+        }
         headerPaint.color = pal.secondary.toArgb()
         // Footer
         var leftTextX = geo.contentLeft.toFloat()
@@ -337,13 +450,23 @@ class ReaderPageView @JvmOverloads constructor(
                 if (paginated == null) return true
                 val dx = event.x - downX[0]
                 val dy = event.y - downY[0]
+                val absDx = kotlin.math.abs(dx)
+                val absDy = kotlin.math.abs(dy)
                 val dt = System.currentTimeMillis() - downTime
-                if (kotlin.math.abs(dx) > touchSlop * 2 && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                val swipeSlop = touchSlop * 2
+                if (absDx > swipeSlop && absDx > absDy) {
+                    // Horizontal swipe: left = next page, right = previous page.
                     if (dx < 0) onNext?.invoke() else onPrev?.invoke()
                     performClick()
                     return true
                 }
-                if (kotlin.math.abs(dx) < touchSlop && kotlin.math.abs(dy) < touchSlop && dt < 400) {
+                if (absDy > swipeSlop && absDy > absDx) {
+                    // Vertical swipe: up = next page, down = previous page.
+                    if (dy < 0) onNext?.invoke() else onPrev?.invoke()
+                    performClick()
+                    return true
+                }
+                if (absDx < touchSlop && absDy < touchSlop && dt < 400) {
                     val w = width.toFloat().coerceAtLeast(1f)
                     when {
                         event.x < w * 0.28f -> onPrev?.invoke()
@@ -397,6 +520,9 @@ class ReaderPageView @JvmOverloads constructor(
     }
 
     companion object {
+        private const val ANIM_DURATION_MS = 280L
+        private const val LOW_BATTERY_COLOR = 0xFFB3261E.toInt()
+
         private val imageExecutor = Executors.newFixedThreadPool(2) { r ->
             Thread(r, "readnovel-image").apply { isDaemon = true }
         }

@@ -20,21 +20,23 @@ class AppSmokeTest {
     val rule = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun emptyLibraryDeskShelvesAndSettingsOpen() {
-        rule.onNodeWithText("只读，不打扰").assertIsDisplayed()
-        rule.onNodeWithText("从一本自己的书开始").assertIsDisplayed()
-
-        // Bottom navigation: 书桌 (recently opened) and 书柜 (shelves) both have friendly empty states.
-        rule.onNodeWithContentDescription("书桌", useUnmergedTree = true).performClick()
-        rule.waitForIdle()
+    fun deskIsStartPageAndTabsAndSettingsOpen() {
+        // The app opens on 书桌; with no opened books it shows the guided empty state.
         rule.onNodeWithText("书桌上还没有书").assertIsDisplayed()
-        rule.onNodeWithContentDescription("书柜", useUnmergedTree = true).performClick()
-        rule.waitForIdle()
-        rule.onNodeWithText("还没有书柜").assertIsDisplayed()
+        rule.onNodeWithText("去书房导入").assertIsDisplayed()
+
+        // 书房 still holds the empty library and the import entry points.
         rule.onNodeWithContentDescription("书房", useUnmergedTree = true).performClick()
         rule.waitForIdle()
         rule.onNodeWithText("只读，不打扰").assertIsDisplayed()
+        rule.onNodeWithText("从一本自己的书开始").assertIsDisplayed()
 
+        rule.onNodeWithContentDescription("书柜", useUnmergedTree = true).performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("还没有书柜").assertIsDisplayed()
+
+        rule.onNodeWithContentDescription("书房", useUnmergedTree = true).performClick()
+        rule.waitForIdle()
         rule.onNodeWithContentDescription("设置").performClick()
         rule.waitForIdle()
         rule.onNodeWithText("数据与备份").assertIsDisplayed()

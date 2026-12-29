@@ -4,6 +4,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -11,6 +12,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.printToString
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ApplicationProvider
 import com.readnovel.app.core.model.BlockStyle
 import com.readnovel.app.core.model.BlockType
@@ -99,9 +102,16 @@ class ReaderFlowTest {
         }
     }
 
+    /** The app now starts on 书桌; seeded books have never been opened, so they only appear in 书房. */
+    private fun openStudyTab() {
+        rule.onNodeWithContentDescription("书房", useUnmergedTree = true).performClick()
+        pumpOnce()
+    }
+
     @Test
     fun openBookShowsReaderTurnsPageOpensTocAndSavesProgress() {
         seedBook()
+        openStudyTab()
         waitFor(10_000) { rule.onAllNodesWithText("测试之书").fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithText("测试之书").performClick()
         // Let the reader load its chapter and paginate. Each pump also drains the Android main looper.
@@ -137,11 +147,31 @@ class ReaderFlowTest {
 
     private fun openBookReady() {
         seedBook()
+        openStudyTab()
         waitFor(10_000) { rule.onAllNodesWithText("测试之书").fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithText("测试之书").performClick()
         repeat(25) {
             pumpOnce()
             Thread.sleep(50)
+        }
+    }
+
+    @Test
+    fun verticalSwipeTurnsPagesForwardAndBack() {
+        openBookReady()
+        // Swipe up -> next page.
+        rule.onRoot().performTouchInput { swipeUp() }
+        pumpOnce()
+        waitFor(8_000) {
+            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 }
+        }
+        assert(runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 })
+
+        // Swipe down -> previous page, back to the start of the chapter.
+        rule.onRoot().performTouchInput { swipeDown() }
+        pumpOnce()
+        waitFor(8_000) {
+            runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) == 0 }
         }
     }
 

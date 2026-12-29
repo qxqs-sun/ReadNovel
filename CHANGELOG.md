@@ -2,6 +2,30 @@
 
 All notable changes to ReadNovel are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-29
+
+Polish release for reading ergonomics: smoother page turns, a battery readout in the immersive reader, vertical swipe paging and opening on 书桌.
+
+### Added
+
+- **Battery readout in the reader header**: while reading, the header right side now shows a battery glyph + percentage next to the clock (lightning bolt and accent colour while charging, red at ≤ 15%). Backed by the sticky `ACTION_BATTERY_CHANGED` broadcast (dynamic receiver only — still zero permissions) with a `BatteryManager` fallback; TalkBack announces “电量 N%”.
+- **Vertical swipe page turn**: swipe up for the next page, swipe down for the previous page; horizontal swipes keep working. The reader menu hint now reads “点击或滑动翻页 · 中间菜单”.
+- **Render regression test**: `ReaderPageViewTest` drives header / battery / auto-turn / cover-animation branches (forward, backward, start / mid / end frames, light & dark palettes).
+
+### Changed
+
+- **Default start page is now 书桌**: the bottom bar order is 书桌 / 书房 / 书柜 and the app opens on 书桌. From an empty desk the guided button jumps to 书房 for importing; back from any other tab returns to 书桌.
+- The reader header now measures the clock / battery block first and ellipsises the chapter title into the remaining width, so a long title never overlaps the status text.
+- Docs, README and the PHJ110 acceptance checklist updated for v1.1.1.
+
+### Fixed
+
+- **Stiff page-turn animation**: `drawPage` previously filled the whole canvas with the page background via `drawColor` even for the translated (moving) page, so the old page was erased on the first frame and the animation degraded into a page sliding over blank paper. Background filling is now limited to the page's own rectangle, and the cover animation uses a 280 ms ease-out curve (`PathInterpolator(0.22, 0.61, 0.36, 1)`), a soft gradient shadow cast by the moving page edge, and a gradual 14% dim on the page underneath.
+
+### Tests
+
+- 27 tests total (was 25): `ReaderFlowTest` gained `verticalSwipeTurnsPagesForwardAndBack` and now navigates to 书房 first (since the app starts on 书桌); `AppSmokeTest` asserts the 书桌 start page; new `ReaderPageViewTest`.
+
 ## [1.1.0] - 2026-12-29
 
 Adds browsing and classification for larger libraries (书桌 / 书柜), renames the library tab to 书房, and brings hands-free reading.
@@ -55,5 +79,6 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 - EPUB table layout is linearized, ruby annotations are omitted, in-body hyperlinks are inactive, and nested TOC levels are flattened in v1.0.
 - TXT Big5 encoding and manual chapter-rule editing are not exposed in the v1.0 UI.
 
+[1.1.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.1
 [1.1.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.0
 [1.0.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.0.0

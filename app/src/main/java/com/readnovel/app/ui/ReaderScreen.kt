@@ -1,8 +1,12 @@
 package com.readnovel.app.ui
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -93,6 +97,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -129,6 +134,57 @@ private fun Context.findActivity(): Activity? = when (this) {
 
 private fun clockText(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
+private data class BatteryInfo(val percent: Int = -1, val charging: Boolean = false)
+
+private fun parseBatteryIntent(intent: Intent?): BatteryInfo? {
+    intent ?: return null
+    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+    val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+    if (level < 0 || scale <= 0) return null
+    val percent = ((level * 100f) / scale).roundToInt().coerceIn(0, 100)
+    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+    return BatteryInfo(percent, charging)
+}
+
+/** Live battery level for the reader header. Uses only the sticky system broadcast, no permission needed. */
+@Composable
+private fun rememberBatteryInfo(): BatteryInfo {
+    val context = LocalContext.current
+    var info by remember { mutableStateOf(BatteryInfo()) }
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                parseBatteryIntent(intent)?.let { info = it }
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+        val sticky = try {
+            ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        } catch (_: Exception) {
+            null
+        }
+        val parsed = parseBatteryIntent(sticky)
+        if (parsed != null) {
+            info = parsed
+        } else {
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            if (bm != null) {
+                val pct = try {
+                    bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                } catch (_: Exception) {
+                    -1
+                }
+                if (pct in 0..100) info = BatteryInfo(pct, bm.isCharging)
+            }
+        }
+        onDispose {
+            runCatching { context.unregisterReceiver(receiver) }
+        }
+    }
+    return info
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderScreen(
@@ -156,6 +212,7 @@ fun ReaderScreen(
             value = clockText()
         }
     }
+    val battery = rememberBatteryInfo()
 
     val geometry = remember(viewport, density, state.settings.marginHorizontalDp, state.settings.marginVerticalDp) {
         if (viewport.width > 0 && viewport.height > 0) {
@@ -297,6 +354,8 @@ fun ReaderScreen(
                                         autoTurnActive = state.autoTurn,
                                         autoTurnRemainingMs = auto.remainingMs,
                                         autoTurnTotalMs = auto.intervalMs,
+                                        batteryPercent = battery.percent,
+                                        batteryCharging = battery.charging,
                                     )
                                 }
                             },
@@ -497,7 +556,7 @@ private fun ReaderMenuOverlay(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("左右点击翻页 · 中间点击菜单", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
+                        Text("点击或滑动翻页 · 中间菜单", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
                         Spacer(Modifier.weight(1f))
                         Text("每 ${state.settings.autoTurnIntervalSec.roundToInt()} 秒自动翻页", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
                     }

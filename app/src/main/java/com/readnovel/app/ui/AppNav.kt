@@ -24,9 +24,10 @@ import androidx.navigation.navArgument
 import com.readnovel.app.AppContainer
 import com.readnovel.app.R
 
+/** Bottom-bar tabs in display order. 书桌 is the start destination, so it comes first. */
 private enum class TopTab(val route: String, val label: String, val icon: Int) {
-    STUDY("library", "书房", R.drawable.ic_tab_study),
     DESK("desk", "书桌", R.drawable.ic_tab_desk),
+    STUDY("library", "书房", R.drawable.ic_tab_study),
     SHELVES("shelves", "书柜", R.drawable.ic_tab_shelf),
 }
 
@@ -40,7 +41,8 @@ fun ReadNovelNavHost(container: AppContainer) {
     val switchTab: (String) -> Unit = { route ->
         if (currentRoute != route) {
             navController.navigate(route) {
-                popUpTo(TopTab.STUDY.route) { saveState = true }
+                // Keep the start destination (书桌) on the back stack and save/restore tab state around it.
+                popUpTo(TopTab.DESK.route) { saveState = true }
                 launchSingleTop = true
                 restoreState = true
             }
@@ -49,19 +51,19 @@ fun ReadNovelNavHost(container: AppContainer) {
 
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            NavHost(navController = navController, startDestination = TopTab.STUDY.route) {
-                composable(TopTab.STUDY.route) {
-                    LibraryScreen(
-                        container = container,
-                        onOpenBook = { bookId -> navController.navigate("reader/$bookId") },
-                        onOpenSettings = { navController.navigate("settings") },
-                    )
-                }
+            NavHost(navController = navController, startDestination = TopTab.DESK.route) {
                 composable(TopTab.DESK.route) {
                     DeskScreen(
                         container = container,
                         onOpenBook = { bookId -> navController.navigate("reader/$bookId") },
                         onGoStudy = { switchTab(TopTab.STUDY.route) },
+                    )
+                }
+                composable(TopTab.STUDY.route) {
+                    LibraryScreen(
+                        container = container,
+                        onOpenBook = { bookId -> navController.navigate("reader/$bookId") },
+                        onOpenSettings = { navController.navigate("settings") },
                     )
                 }
                 composable(TopTab.SHELVES.route) {
