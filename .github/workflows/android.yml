@@ -28,10 +28,31 @@ jobs:
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
 
       - name: Unit tests (JVM + Robolectric + Compose)
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+        run: |
+          # Maven Central occasionally answers with HTTP 429 (rate limit); retry the Gradle invocation instead of failing the build.
+          for attempt in 1 2 3; do
+            if ./gradlew :app:testDebugUnitTest --stacktrace; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Attempt $attempt failed (possibly Maven Central 429); retrying in 25s..."
+              sleep 25
+            fi
+          done
+          exit 1
 
       - name: Pure release gate
-        run: ./gradlew :app:verifyPureRelease --stacktrace
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew :app:verifyPureRelease --stacktrace; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Attempt $attempt failed (possibly Maven Central 429); retrying in 25s..."
+              sleep 25
+            fi
+          done
+          exit 1
 
       - name: Upload reports and release APK
         if: always()
