@@ -2,6 +2,18 @@
 
 All notable changes to ReadNovel are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.3] - 2026-12-30
+
+Makes chapter changes in scroll mode strictly manual and turns scroll-mode auto-turn into a continuous downward auto scroll.
+
+### Changed
+
+- **Manual chapter crossing in scroll mode**: reaching the end of a chapter (drag, fling or upward pull) no longer jumps to the next chapter, and pulling down at the top no longer jumps to the previous chapter. Scrolling past the last page reveals an inline **“下一章”** button panel; pulling down at the top reveals an inline **“上一章”** button panel. Tapping the pill button (or the existing left / right tap zones at the boundary) changes the chapter, with the 320 ms continuous scroll transition still applied. Chapter 1 has no previous panel and the last chapter has no next panel.
+- **Auto scroll in scroll mode**: the auto-turn action in scroll mode is now a continuous, frame-by-frame downward scroll (speed = one screen per configured interval, default 15 s) instead of a one-screen step every interval. The menu button reads “自动滚动 / 停止滚动”, the header shows “自动滚动中”, and the bottom accent bar stays lit while active. It pauses while a finger is down or during a chapter transition.
+- **Auto scroll stops at the chapter end**: it never crosses into the next chapter automatically. When the end panel is reached it stops and shows “已到本章末尾，点“下一章”继续” (or “已读到全书末尾” on the final chapter), leaving the manual “下一章” button to the reader.
+- Paged mode auto-turn, swipe-down bookmarking and the cover animation are unchanged.
+- Tests: 33 total (was 32). Scroll tests were rewritten around manual panel buttons, auto scroll now has a flow test that verifies continuous progress plus stopping at the chapter end, and the scroll chapter-transition test uses panels.
+
 ## [1.2.2] - 2026-12-30
 
 Makes chapter-to-chapter changes smooth in scroll mode and moves the scroll-mode bookmark gesture to a left swipe.
@@ -127,6 +139,7 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 [1.2.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.0
 [1.2.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.1
 [1.2.2]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.2
+[1.2.3]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.3
 [1.1.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.1
 [1.1.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.0
 [1.0.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.0.0

@@ -475,8 +475,8 @@ class ReaderViewModel(
     }
 
     /**
-     * Continuous-scroll mode: the user pulled down / flung down at the top of the chapter.
-     * Scroll mode never marks bookmarks with this gesture; it goes back to the end of the previous chapter instead.
+     * Continuous-scroll mode: the user tapped the inline "上一章" button at the top of the chapter.
+     * Chapter changes in scroll mode are always manual and never triggered by reaching the boundary.
      */
     fun onScrollReachStart() {
         val s = _state.value
@@ -554,7 +554,7 @@ class ReaderViewModel(
             it.copy(
                 autoTurn = true,
                 message = if (scrollMode) {
-                    "自动翻页已开启：每 ${interval / 1000L} 秒向下滚动一屏，点击屏幕中央可暂停"
+                    "自动滚动已开启：每 ${interval / 1000L} 秒向下滚动一屏，点击屏幕中央可暂停"
                 } else {
                     "自动翻页已开启：每 ${interval / 1000L} 秒一页，点击屏幕中央可暂停"
                 },
@@ -562,6 +562,10 @@ class ReaderViewModel(
         }
         _autoTurnUi.value = AutoTurnUi(interval, interval)
         autoTurnJob?.cancel()
+        autoTurnJob = null
+        // Scroll mode is driven by ReaderPageView as a continuous, frame-by-frame downward scroll instead of a
+        // per-interval page jump. The view stops at the end of the chapter and calls onAutoScrollReachedEnd().
+        if (scrollMode) return
         autoTurnJob = viewModelScope.launch {
             var seenSerial = pageSerial
             var remaining = autoTurnIntervalMs()
@@ -603,6 +607,18 @@ class ReaderViewModel(
         autoTurnJob = null
         if (_state.value.autoTurn) _state.update { it.copy(autoTurn = false) }
         _autoTurnUi.value = AutoTurnUi()
+    }
+
+    /** Scroll mode: the continuous auto scroll reached the end of the chapter (it never jumps chapters by itself). */
+    fun onAutoScrollReachedEnd() {
+        val s = _state.value
+        if (!s.autoTurn) return
+        stopAutoTurn()
+        flushProgress()
+        val hasNext = s.chapterIdx + 1 < s.chapters.size
+        _state.update {
+            it.copy(message = if (hasNext) "已到本章末尾，点“下一章”继续" else "已读到全书末尾")
+        }
     }
 
     fun pageTextForAccessibility(s: ReaderUiState = _state.value): String {

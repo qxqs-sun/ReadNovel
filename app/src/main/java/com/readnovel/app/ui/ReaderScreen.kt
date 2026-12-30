@@ -333,6 +333,7 @@ fun ReaderScreen(
                                 v.onScrollEnd = { vm.onNext() }
                                 v.onScrollStart = { vm.onScrollReachStart() }
                                 v.onBookmarkSwipe = { vm.markBookmarkFromGesture() }
+                                v.onAutoScrollEnd = { vm.onAutoScrollReachedEnd() }
                                 val pg = state.paginated
                                 val geo = geometry
                                 if (pg == null || geo == null) {
@@ -363,6 +364,8 @@ fun ReaderScreen(
                                         readingMode = state.settings.readingMode,
                                         pageTurnStyle = state.settings.pageTurnStyle,
                                         chapterTransition = state.chapterTransition,
+                                        hasPrevChapter = state.chapterIdx > 0,
+                                        hasNextChapter = state.chapterIdx < state.chapters.lastIndex,
                                     )
                                 }
                             },
@@ -530,9 +533,15 @@ private fun ReaderMenuOverlay(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = onOpenSearch, contentPadding = compactButton, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) { Text("搜索本书") }
                         TextButton(onClick = onOpenTypography, contentPadding = compactButton, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) { Text("排版与主题") }
+                        val scrollReading = state.settings.readingMode == "scroll"
                         TextButton(onClick = onToggleAutoTurn, contentPadding = compactButton, colors = ButtonDefaults.textButtonColors(contentColor = palette.text)) {
                             Text(
-                                if (autoTurn) "停止翻页" else "自动翻页",
+                                when {
+                                    scrollReading && autoTurn -> "停止滚动"
+                                    scrollReading -> "自动滚动"
+                                    autoTurn -> "停止翻页"
+                                    else -> "自动翻页"
+                                },
                                 fontWeight = if (autoTurn) FontWeight.SemiBold else FontWeight.Normal,
                             )
                         }
@@ -563,14 +572,20 @@ private fun ReaderMenuOverlay(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val scrollReading = state.settings.readingMode == "scroll"
                         Text(
-                            if (state.settings.readingMode == "scroll") "上下滚动阅读 · 左滑加书签 · 章首下拉回上一章"
+                            if (scrollReading) "上下滚动 · 左滑书签 · 章末点“下一章”"
                             else "点击/左右滑动翻页 · 下滑加书签",
                             color = palette.secondary.copy(alpha = 0.75f),
                             fontSize = 11.sp,
                         )
                         Spacer(Modifier.weight(1f))
-                        Text("每 ${state.settings.autoTurnIntervalSec.roundToInt()} 秒自动翻页", color = palette.secondary.copy(alpha = 0.75f), fontSize = 11.sp)
+                        Text(
+                            if (scrollReading) "每 ${state.settings.autoTurnIntervalSec.roundToInt()} 秒自动滚动"
+                            else "每 ${state.settings.autoTurnIntervalSec.roundToInt()} 秒自动翻页",
+                            color = palette.secondary.copy(alpha = 0.75f),
+                            fontSize = 11.sp,
+                        )
                     }
                 }
             }
@@ -791,17 +806,18 @@ private fun TypographySheetContent(
             SheetPill("旧页滑出", settings.pageTurnStyle != "cover") { onUpdate { it.copy(pageTurnStyle = "slide") } }
             SheetPill("新页覆盖", settings.pageTurnStyle == "cover") { onUpdate { it.copy(pageTurnStyle = "cover") } }
         }
+        val scrollReading = settings.readingMode == "scroll"
         SheetSlider(
-            label = "自动翻页间隔",
+            label = if (scrollReading) "自动滚动速度" else "自动翻页间隔",
             value = settings.autoTurnIntervalSec.coerceIn(3f, 120f),
             range = 3f..120f,
-            valueText = { "${it.roundToInt()} 秒" },
+            valueText = { if (scrollReading) "${it.roundToInt()} 秒 / 屏" else "${it.roundToInt()} 秒" },
             onCommit = { v -> onUpdate { it.copy(autoTurnIntervalSec = v.roundToInt().toFloat()) } },
         )
         Text(
-            "上下滚动：连续拖动阅读，滚到章末继续上拉会平滑滚入下一章，章首下拉（或快速下滑）平滑滚回上一章；向左滑动给当前页加书签。" +
+            "上下滚动：连续拖动、松手带惯性；章节切换以手动为准——滚到章末出现“下一章”按钮、滚到章首出现“上一章”按钮，点击后才换章（滚动与惯性不会自动跳章）；向左滑动给当前页加书签，也可以点屏幕右侧 / 左侧区域滚一屏。" +
                 "左右翻页：点击/左右滑动翻页，下滑可加书签；“旧页滑出”为当前页沿阅读方向滑走，“新页覆盖”为下一页从右侧覆上来。" +
-                "自动翻页在两种方式下都可使用（翻页模式下翻一页，滚动模式下向下滚一屏）；点击屏幕中央可暂停。",
+                "自动翻页：滚动模式下是连续自动向下滚动（每 N 秒滚一屏的速度，到本章末尾自动暂停，不会自动跳章）；翻页模式下每 N 秒翻一页；点击屏幕中央可暂停。",
             style = MaterialTheme.typography.bodyMedium,
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -23,6 +23,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.time.Duration
+import kotlin.math.roundToInt
 
 /**
  * Drives ReaderPageView without Compose: header / battery / auto-turn / cover-animation drawing,
@@ -226,7 +227,7 @@ class ReaderPageViewTest {
     }
 
     @Test
-    fun scrollModePullsDownToPreviousChapterAndPullsPastChapterEnd() {
+    fun scrollModeManualChapterPanelsAndSwipeLeftBookmark() {
         val palette = Palettes.byId("paper")
         val geo = PageGeometryFactory.compute(width, height, 2f, 20f, 16f)
         val style = ReaderStyle()
@@ -234,62 +235,60 @@ class ReaderPageViewTest {
         val pages = layout.pages.size
         assertTrue("expected multiple pages, got $pages", pages >= 2)
         val slot = geo.contentHeight
+        val panelH = (84f * geo.density).roundToInt()
         val (view, canvas) = newView()
-        val reportedPages = ArrayList<Int>()
-        var endCount = 0
         var startCount = 0
+        var endCount = 0
         var bookmarkCount = 0
+        val reportedPages = ArrayList<Int>()
         view.onScrollPage = { reportedPages.add(it) }
-        view.onScrollEnd = { endCount++ }
         view.onScrollStart = { startCount++ }
+        view.onScrollEnd = { endCount++ }
         view.onBookmarkSwipe = { bookmarkCount++ }
+        // Middle chapter: both the leading "上一章" panel and trailing "下一章" panel exist.
         view.setPage(
             paginated = layout, pageIndex = 0, geometry = geo, style = style, palette = palette,
-            headerTitle = "标题", clockText = "12:00", percentText = "1%", isBookmarked = false,
+            headerTitle = "第二章", clockText = "12:00", percentText = "1%", isBookmarked = false,
             animate = false, batteryPercent = 80, readingMode = "scroll", pageTurnStyle = "slide",
+            hasPrevChapter = true, hasNextChapter = true,
         )
         view.draw(canvas)
 
         // Swiping left marks a bookmark once per gesture; swiping right does nothing.
         dragHorizontal(view, 650f, 150f)
         assertEquals(1, bookmarkCount)
-        assertEquals(0, startCount)
         dragHorizontal(view, 150f, 650f)
         assertEquals(1, bookmarkCount)
+        assertEquals("horizontal swipes never switch chapters", 0, startCount + endCount)
+
+        // Pulling down at the top only reveals the "上一章" panel; it never switches chapters or adds bookmarks.
+        drag(view, 360f, 300f, 620f, steps = 6)
+        view.draw(canvas)
         assertEquals(0, startCount)
-        assertEquals("horizontal swipe must not scroll the column", 0, reportedPages.size)
-
-        // At the top of a chapter, pulling down past ~56 dp requests the previous chapter once; it never marks a bookmark.
-        drag(view, 360f, 300f, 560f, steps = 6)
-        assertEquals(1, startCount)
-        assertEquals(1, bookmarkCount)
-        view.draw(canvas)
-
-        // Scroll down exactly one page height: page 1 is reported and the scrolled content redraws.
-        val upFrom = height - 80f
-        val upTo = upFrom - slot
-        drag(view, 360f, upFrom, upTo, steps = 16, stepMs = 40L)
-        view.draw(canvas)
-        assertEquals(listOf(1), reportedPages)
-        assertEquals("scrolling exactly one page must not request the next chapter", 0, endCount)
-        assertEquals(1, startCount)
-        assertEquals("vertical scrolling must not fire the bookmark gesture", 1, bookmarkCount)
-
-        // Dragging back down to the top from the middle of the chapter (and past it) must not jump to the previous
-        // chapter: only a gesture that starts at the very top is allowed to.
-        drag(view, 360f, 80f, height - 40f, steps = 24, stepMs = 30L)
-        view.draw(canvas)
-        assertEquals("dragging back to the top from mid-chapter must not trigger the previous chapter", 1, startCount)
+        assertEquals(0, endCount)
         assertEquals(1, bookmarkCount)
 
-        // Keep dragging up until the end of the chapter; pulling past the end requests the next chapter once.
-        repeat(14) {
-            if (endCount > 0) return@repeat
-            drag(view, 360f, height - 60f, 60f, steps = 12, stepMs = 40L)
+        // Tapping the revealed "上一章" button triggers the manual previous-chapter request.
+        val centerX = geo.contentLeft + geo.contentWidth / 2f
+        val topButtonY = geo.contentTop + panelH / 2f
+        tap(view, centerX, topButtonY)
+        assertEquals(1, startCount)
+        assertEquals(0, endCount)
+
+        // Scroll all the way to the bottom: the "下一章" panel is revealed, but nothing fires by itself.
+        repeat(40) {
+            drag(view, 360f, height - 40f, 40f, steps = 12, stepMs = 40L)
         }
-        assertEquals(1, endCount)
         view.draw(canvas)
+        assertEquals("reaching the end of a chapter must not request the next chapter", 0, endCount)
+        assertEquals(1, startCount)
         assertEquals("vertical gestures never fire the bookmark gesture", 1, bookmarkCount)
+        assertTrue("scrolling should report page changes", reportedPages.isNotEmpty())
+
+        // Tapping the "下一章" button is what finally requests the next chapter.
+        val bottomButtonY = geo.contentTop + slot - panelH / 2f
+        tap(view, centerX, bottomButtonY)
+        assertEquals(1, endCount)
         assertEquals(1, startCount)
     }
 
@@ -313,6 +312,7 @@ class ReaderPageViewTest {
                 headerTitle = if (chapter == 0) "第一章" else "第二章", clockText = "12:00", percentText = "1%",
                 isBookmarked = false, animate = false, batteryPercent = 80,
                 readingMode = "scroll", pageTurnStyle = "slide", chapterTransition = transition,
+                hasPrevChapter = chapter > 0, hasNextChapter = chapter == 0,
             )
         }
 

@@ -25,6 +25,7 @@ import com.readnovel.app.core.model.IrSpan
 import com.readnovel.app.core.util.TextUtil
 import com.readnovel.app.data.db.BookEntity
 import com.readnovel.app.data.db.ChapterEntity
+import com.readnovel.app.reader.PageGeometryFactory
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -33,6 +34,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.SQLiteMode
+import kotlin.math.roundToInt
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -187,10 +189,22 @@ class ReaderFlowTest {
         runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 
+    /** Clicks the inline "上一章" / "下一章" panel button drawn by ReaderPageView at the chapter boundary. */
+    private fun tapChapterPanelButton(top: Boolean) {
+        val density = rule.activity.resources.displayMetrics.density
+        val bounds = rule.onRoot().fetchSemanticsNode().boundsInRoot
+        val geo = PageGeometryFactory.compute(bounds.width.toInt(), bounds.height.toInt(), density, 20f, 16f)
+        val panelH = (84f * density).roundToInt()
+        val x = geo.contentLeft + geo.contentWidth / 2f
+        val y = if (top) geo.contentTop + panelH / 2f else geo.contentTop + geo.contentHeight - panelH / 2f
+        rule.onRoot().performTouchInput { click(Offset(x, y)) }
+        pumpOnce()
+    }
+
     @Test
-    fun scrollModePullDownAtTopGoesToPreviousChapterWithoutBookmark() {
+    fun scrollModeChapterChangeIsManualAndPullDownDoesNotLeaveChapter() {
         openBookReady("scroll")
-        // At the top of the first chapter, pulling down neither adds a bookmark nor leaves the book.
+        // Pulling down at the top of chapter 1 neither marks a bookmark nor leaves the book.
         rule.onRoot().performTouchInput {
             swipe(start = Offset(width * 0.5f, height * 0.3f), end = Offset(width * 0.5f, height * 0.85f), durationMillis = 500)
         }
@@ -208,16 +222,38 @@ class ReaderFlowTest {
         rule.onNodeWithText("第二章 继续").performClick()
         pumpOnce()
         waitFor(10_000) { runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx == 1 } }
-        // Give the chapter-2 layout and its initial scroll position a few frames to settle.
         repeat(6) { pumpOnce(); Thread.sleep(30) }
 
-        // Pulling down at the top of chapter 2 returns to the end of chapter 1, and still creates no bookmark.
+        // Pulling down at the top only reveals the "上一章" panel; chapter 2 stays open until the button is tapped.
         rule.onRoot().performTouchInput {
             swipe(start = Offset(width * 0.5f, height * 0.3f), end = Offset(width * 0.5f, height * 0.85f), durationMillis = 500)
         }
-        pumpOnce()
+        repeat(4) { pumpOnce(); Thread.sleep(30) }
+        assertEquals(1, runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx })
+
+        // Tapping the panel button manually returns to the end of chapter 1, with no bookmark created.
+        tapChapterPanelButton(top = true)
         waitFor(12_000) { runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx == 0 } }
         assertEquals(0, runBlocking { app().container.libraryRepository.getBookmarksAll().count { it.bookId == bookId } })
+        runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
+    }
+
+    @Test
+    fun scrollModeReachingChapterEndStaysUntilNextChapterIsTapped() {
+        openBookReady("scroll")
+        // Scroll to the bottom of chapter 1: reaching the end must never switch chapters by itself.
+        repeat(10) {
+            rule.onRoot().performTouchInput {
+                swipe(start = Offset(width * 0.5f, height * 0.9f), end = Offset(width * 0.5f, height * 0.1f), durationMillis = 500)
+            }
+            pumpOnce()
+            Thread.sleep(20)
+        }
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx ?: 0 })
+
+        // Only tapping the "下一章" panel button advances to chapter 2.
+        tapChapterPanelButton(top = false)
+        waitFor(12_000) { runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx == 1 } }
         runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 
@@ -320,13 +356,19 @@ class ReaderFlowTest {
         }
         rule.onRoot().performTouchInput { click(center) }
         pumpOnce()
-        waitFor(5_000) { rule.onAllNodesWithText("自动翻页").fetchSemanticsNodes().isNotEmpty() }
-        rule.onNodeWithText("自动翻页").performClick()
+        waitFor(5_000) { rule.onAllNodesWithText("自动滚动").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("自动滚动").performClick()
 
-        // In scroll mode, automatic page turning advances the reading position by one screen.
-        waitFor(20_000) {
+        // Scroll mode auto-turn is a continuous downward scroll: the top page advances while the chapter stays manual.
+        waitFor(25_000) {
             runBlocking { (app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0) > 0 }
         }
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx ?: 0 })
+        // At the end of the chapter it pauses with a hint instead of jumping to the next chapter by itself.
+        waitFor(40_000) {
+            org.robolectric.shadows.ShadowToast.getTextOfLatestToast()?.contains("已到本章末尾") == true
+        }
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx ?: 0 })
         runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 }
