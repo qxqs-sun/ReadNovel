@@ -53,6 +53,8 @@ data class ReaderUiState(
     val message: String? = null,
     val highlight: TextHighlight? = null,
     val autoTurn: Boolean = false,
+    /** Scroll mode chapter-to-chapter transition: +1 forward (next chapter), -1 backward (previous), 0 none. */
+    val chapterTransition: Int = 0,
 )
 
 /** Countdown shown while automatic page turning is active. Updated on its own flow to avoid recomposing the reader. */
@@ -101,6 +103,7 @@ class ReaderViewModel(
     private var pendingChapter = 0
     private var pendingOffset = 0
     private var pendingHighlight: TextHighlight? = null
+    private var pendingAnimateChapter = false
     private var generation = 0
     private var layoutJob: Job? = null
     private var currentIr: ChapterIr? = null
@@ -209,23 +212,31 @@ class ReaderViewModel(
         requestLayoutAt(pendingChapter, pendingOffset)
     }
 
-    private fun requestLayoutAt(chapterIdx: Int, offset: Int, highlight: TextHighlight? = null) {
+    private fun requestLayoutAt(
+        chapterIdx: Int,
+        offset: Int,
+        highlight: TextHighlight? = null,
+        animateChapter: Boolean = false,
+    ) {
         val s = _state.value
         if (s.chapters.isEmpty()) return
         val ch = chapterIdx.coerceIn(0, s.chapters.lastIndex)
         pendingChapter = ch
         pendingOffset = offset.coerceAtLeast(0)
         pendingHighlight = highlight
+        pendingAnimateChapter = animateChapter
         if (viewportW <= 0 || viewportH <= 0) return
         val gen = ++generation
         layoutJob?.cancel()
         layoutPending = true
+        val animate = pendingAnimateChapter
+        pendingAnimateChapter = false
         layoutJob = viewModelScope.launch {
-            performLayout(gen, ch, pendingOffset)
+            performLayout(gen, ch, pendingOffset, animate)
         }
     }
 
-    private suspend fun performLayout(gen: Int, chapterIdx: Int, targetOffset: Int) {
+    private suspend fun performLayout(gen: Int, chapterIdx: Int, targetOffset: Int, animateChapter: Boolean = false) {
         val snapshot = _state.value
         val meta = snapshot.chapters.getOrNull(chapterIdx) ?: return
         val settings = snapshot.settings
@@ -256,6 +267,12 @@ class ReaderViewModel(
             pendingHighlight = null
             currentIr = ir
             layoutPending = false
+            // Only adjacent-chapter navigation (scroll end / start, paged prev-next crossing a chapter) animates.
+            // Jumping from the TOC / search / slider and re-layouts keep the immediate switch.
+            val previousChapter = snapshot.chapterIdx
+            val transition = if (animateChapter && snapshot.paginated != null && previousChapter != chapterIdx) {
+                if (chapterIdx > previousChapter) 1 else -1
+            } else 0
             _state.update {
                 it.copy(
                     chapterIdx = chapterIdx,
@@ -263,6 +280,7 @@ class ReaderViewModel(
                     pageIdx = pageIdx,
                     layoutError = null,
                     highlight = appliedHighlight,
+                    chapterTransition = transition,
                 )
             }
             afterPageChanged()
@@ -342,7 +360,7 @@ class ReaderViewModel(
             afterPageChanged()
             true
         } else if (s.chapterIdx + 1 < s.chapters.size) {
-            requestLayoutAt(s.chapterIdx + 1, 0)
+            requestLayoutAt(s.chapterIdx + 1, 0, animateChapter = true)
             true
         } else {
             stopAutoTurn()
@@ -362,7 +380,7 @@ class ReaderViewModel(
             _state.update { it.copy(pageIdx = (it.pageIdx - 1).coerceAtLeast(0), layoutError = null, highlight = null) }
             afterPageChanged()
         } else if (s.chapterIdx > 0) {
-            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE)
+            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE, animateChapter = true)
         } else {
             _state.update { it.copy(message = "已经是第一页") }
         }
@@ -435,8 +453,8 @@ class ReaderViewModel(
     }
 
     /**
-     * Adds a bookmark for the current page when triggered by a gesture (swipe down in paged mode only).
-     * Never removes an existing bookmark.
+     * Adds a bookmark for the current page when triggered by a gesture (swipe down in paged mode,
+     * swipe left in scroll mode). Never removes an existing bookmark.
      */
     fun markBookmarkFromGesture() {
         val s = _state.value
@@ -464,7 +482,7 @@ class ReaderViewModel(
         val s = _state.value
         if (s.paginated == null) return
         if (s.chapterIdx > 0) {
-            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE)
+            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE, animateChapter = true)
         } else {
             _state.update { it.copy(message = "已经是第一章") }
         }

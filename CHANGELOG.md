@@ -2,6 +2,18 @@
 
 All notable changes to ReadNovel are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] - 2026-12-30
+
+Makes chapter-to-chapter changes smooth in scroll mode and moves the scroll-mode bookmark gesture to a left swipe.
+
+### Changed
+
+- **Smooth cross-chapter scrolling (scroll mode)**: crossing a chapter boundary no longer snaps to the new chapter. The old chapter's last page keeps sliding up while the next chapter enters from below (forward), or the current chapter is pushed down while the previous chapter's last page enters from above (backward). The transition takes 320 ms with the same ease-out curve as page turns and is triggered by chapter-end pull / fling, chapter-top pull / fling, side tap zones, paged prev/next near boundaries and auto page turn.
+- **Scroll-mode bookmark gesture is now swipe left**: a leftward horizontal swipe (about 40 dp) marks a bookmark for the page at the top of the viewport. Right swipes and vertical drags are ignored; only one bookmark per gesture. Paged mode keeps swipe-down bookmarking.
+- Touching the screen during a chapter transition snaps it to the final position, and TOC / search / slider jumps and re-layouts still switch immediately without the slide.
+- Reader menu hint in scroll mode reads “上下滚动阅读 · 左滑加书签 · 章首下拉回上一章”; the typography sheet note is updated accordingly.
+- Tests: 32 total (was 30). Added `scrollModeChapterTransitionsAnimateAcrossChapterBoundaries` and `scrollModeSwipeLeftMarksBookmark`; extended the scroll gesture test with left/right swipe bookmark cases.
+
 ## [1.2.1] - 2026-12-29
 
 Fixes the scroll-mode gesture conflict introduced in 1.2.0: pulling down at the top of a chapter added a bookmark, leaving no way to scroll back into the previous chapter.
@@ -114,6 +126,7 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 
 [1.2.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.0
 [1.2.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.1
+[1.2.2]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.2
 [1.1.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.1
 [1.1.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.0
 [1.0.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.0.0

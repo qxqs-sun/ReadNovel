@@ -362,6 +362,7 @@ fun ReaderScreen(
                                         batteryCharging = battery.charging,
                                         readingMode = state.settings.readingMode,
                                         pageTurnStyle = state.settings.pageTurnStyle,
+                                        chapterTransition = state.chapterTransition,
                                     )
                                 }
                             },
@@ -563,7 +564,7 @@ private fun ReaderMenuOverlay(
                     )
                     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            if (state.settings.readingMode == "scroll") "上下滚动阅读 · 章首下拉回上一章"
+                            if (state.settings.readingMode == "scroll") "上下滚动阅读 · 左滑加书签 · 章首下拉回上一章"
                             else "点击/左右滑动翻页 · 下滑加书签",
                             color = palette.secondary.copy(alpha = 0.75f),
                             fontSize = 11.sp,
@@ -798,7 +799,7 @@ private fun TypographySheetContent(
             onCommit = { v -> onUpdate { it.copy(autoTurnIntervalSec = v.roundToInt().toFloat()) } },
         )
         Text(
-            "上下滚动：连续拖动阅读，滚到章末继续上拉进入下一章，章首下拉（或快速下滑）回到上一章。" +
+            "上下滚动：连续拖动阅读，滚到章末继续上拉会平滑滚入下一章，章首下拉（或快速下滑）平滑滚回上一章；向左滑动给当前页加书签。" +
                 "左右翻页：点击/左右滑动翻页，下滑可加书签；“旧页滑出”为当前页沿阅读方向滑走，“新页覆盖”为下一页从右侧覆上来。" +
                 "自动翻页在两种方式下都可使用（翻页模式下翻一页，滚动模式下向下滚一屏）；点击屏幕中央可暂停。",
             style = MaterialTheme.typography.bodyMedium,

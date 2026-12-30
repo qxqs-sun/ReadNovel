@@ -91,6 +91,18 @@ class ReaderPageView @JvmOverloads constructor(
     private var endAdvanceFired: Boolean = false
     private var flingPrevPending: Boolean = false
     private var downAtTop: Boolean = false
+    private var scrollGestureAxis: Int = 0 // 0 = undecided, 1 = vertical scroll, 2 = horizontal gesture
+    private var horizontalBookmarkFired: Boolean = false
+
+    // Scroll-mode chapter-to-chapter transitions: the old chapter and the new chapter slide together as one
+    // continuous vertical column, instead of the new chapter popping in.
+    private var transActive: Boolean = false
+    private var transForward: Boolean = true
+    private var transProgress: Float = 1f
+    private var transOldPaginated: PaginatedChapter? = null
+    private var transOldMax: Int = 0
+    private var transOldScrollY: Float = 0f
+    private var transAnimator: ValueAnimator? = null
 
     private val headerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif", Typeface.NORMAL)
@@ -143,6 +155,7 @@ class ReaderPageView @JvmOverloads constructor(
         batteryCharging: Boolean = false,
         readingMode: String = "paged",
         pageTurnStyle: String = "slide",
+        chapterTransition: Int = 0,
     ) {
         density = geometry.density
         this.warmth = warmth.coerceIn(0f, 0.3f)
@@ -217,8 +230,9 @@ class ReaderPageView @JvmOverloads constructor(
         placeholderPaint.color = palette.text.copy(alpha = 0.08f).toArgb()
 
         if (scrollMode) {
-            syncScroll(paginated, pageIndex, geometry)
+            syncScroll(paginated, pageIndex, geometry, chapterTransition)
         } else {
+            cancelScrollTransition()
             scrollPaginated = null
             scrollGeometry = null
             scrollAnimTargetPage = null
@@ -239,6 +253,7 @@ class ReaderPageView @JvmOverloads constructor(
 
     fun clearPage() {
         animator?.cancel()
+        cancelScrollTransition()
         animOld = null
         paginated = null
         pageIndex = 0
@@ -261,9 +276,10 @@ class ReaderPageView @JvmOverloads constructor(
 
     private fun pageForScroll(y: Float): Int = (y / slotHeight()).toInt().coerceIn(0, lastPageIndex())
 
-    private fun syncScroll(pg: PaginatedChapter?, pageIndex: Int, geo: PageGeometry) {
+    private fun syncScroll(pg: PaginatedChapter?, pageIndex: Int, geo: PageGeometry, transitionDir: Int = 0) {
         val pageCount = pg?.pages?.size ?: 0
         if (pg == null || pageCount == 0) {
+            cancelScrollTransition()
             scrollPaginated = null
             scrollGeometry = null
             scrollY = 0f
@@ -276,7 +292,11 @@ class ReaderPageView @JvmOverloads constructor(
         }
         val slot = geo.contentHeight.coerceAtLeast(1)
         val newMax = ((pageCount - 1).coerceAtLeast(0)) * slot
-        val chapterChanged = scrollPaginated !== pg || scrollGeometry != geo
+        val oldPaginated = scrollPaginated
+        val oldGeometry = scrollGeometry
+        val oldMax = maxScroll
+        val oldScrollY = scrollY
+        val chapterChanged = oldPaginated !== pg || oldGeometry != geo
         val clampedPage = pageIndex.coerceIn(0, pageCount - 1)
         scrollPaginated = pg
         scrollGeometry = geo
@@ -286,12 +306,24 @@ class ReaderPageView @JvmOverloads constructor(
             scrollAnimTargetPage = null
             flingAdvancePending = false
             flingPrevPending = false
+            // Abort any half-finished previous transition so its old chapter cannot leak into the new one.
+            cancelScrollTransition()
             scrollY = (clampedPage * slot).toFloat().coerceIn(0f, newMax.toFloat())
             currentScrollPage = clampedPage
+            val oldPages = oldPaginated?.pages?.size ?: 0
+            val canSlide = transitionDir != 0 && oldPaginated != null && oldGeometry == geo && oldPages > 0 &&
+                (
+                    (transitionDir > 0 && clampedPage == 0 && oldMax == (oldPages - 1).coerceAtLeast(0) * slot) ||
+                        (transitionDir < 0 && clampedPage == pageCount - 1)
+                    )
+            if (canSlide) {
+                startScrollTransition(oldPaginated!!, oldMax, oldScrollY, transitionDir > 0)
+            }
             return
         }
         if (clampedPage != currentScrollPage && scrollAnimTargetPage != clampedPage) {
             // An external jump (tap zone, TOC, search hit, slider, auto-turn) within the same chapter.
+            if (transActive) cancelScrollTransition()
             val from = scrollY.roundToInt().coerceIn(0, newMax)
             val targetY = (clampedPage * slot).coerceIn(0, newMax)
             scrollAnimTargetPage = clampedPage
@@ -299,6 +331,52 @@ class ReaderPageView @JvmOverloads constructor(
             scroller.startScroll(0, from, 0, targetY - from, SCROLL_ANIM_MS)
             postInvalidateOnAnimation()
         }
+    }
+
+    private fun startScrollTransition(old: PaginatedChapter, oldMax: Int, oldScrollY: Float, forward: Boolean) {
+        transOldPaginated = old
+        transOldMax = oldMax
+        transOldScrollY = oldScrollY
+        transForward = forward
+        transActive = true
+        transProgress = 0f
+        transAnimator?.cancel()
+        transAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = CHAPTER_TURN_MS
+            interpolator = pageTurnInterpolator
+            addUpdateListener {
+                transProgress = it.animatedValue as Float
+                invalidate()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    finishScrollTransition()
+                }
+            })
+            start()
+        }
+        invalidate()
+    }
+
+    private fun finishScrollTransition() {
+        transAnimator = null
+        transActive = false
+        transOldPaginated = null
+        transProgress = 1f
+        invalidate()
+    }
+
+    private fun cancelScrollTransition() {
+        val a = transAnimator
+        transAnimator = null
+        if (a != null) {
+            a.removeAllListeners()
+            a.cancel()
+        }
+        transActive = false
+        transOldPaginated = null
+        transProgress = 1f
+        invalidate()
     }
 
     private fun setScrollYFromUser(value: Float) {
@@ -449,17 +527,25 @@ class ReaderPageView @JvmOverloads constructor(
         val maxS = ((pageCount - 1).coerceAtLeast(0)) * slot
         val y = scrollY.coerceIn(0f, maxS.toFloat())
         val topPage = (y / slot).toInt().coerceIn(0, pageCount - 1)
-        val bottomPage = ((y + slot - 1f) / slot).toInt().coerceIn(topPage, pageCount - 1)
         val right = (geo.contentLeft + geo.contentWidth).toFloat()
 
         val save = canvas.save()
         canvas.clipRect(geo.contentLeft.toFloat(), geo.contentTop.toFloat(), right, (geo.contentTop + geo.contentHeight).toFloat())
-        canvas.translate(geo.contentLeft.toFloat(), geo.contentTop.toFloat() - y)
-        for (i in topPage..bottomPage) {
-            val cs = canvas.save()
-            canvas.translate(0f, i * slot.toFloat())
-            drawPageBody(canvas, pg, pg.pages[i], geo, pal, highlight)
-            canvas.restoreToCount(cs)
+        canvas.translate(geo.contentLeft.toFloat(), geo.contentTop.toFloat())
+        val oldPg = transOldPaginated
+        if (transActive && oldPg != null) {
+            val p = transProgress.coerceIn(0f, 1f)
+            if (transForward) {
+                // Next chapter: the old chapter's last page keeps scrolling up while the new chapter enters from below.
+                drawScrollColumn(canvas, oldPg, geo, pal, -(transOldMax + p * slot), null)
+                drawScrollColumn(canvas, pg, geo, pal, (1f - p) * slot, highlight)
+            } else {
+                // Previous chapter: the current chapter is pushed down while the previous chapter's last page enters from above.
+                drawScrollColumn(canvas, pg, geo, pal, transOldScrollY + p * slot, highlight)
+                drawScrollColumn(canvas, oldPg, geo, pal, -(maxS + (1f - p) * slot), null)
+            }
+        } else {
+            drawScrollColumn(canvas, pg, geo, pal, -y, highlight)
         }
         canvas.restoreToCount(save)
 
@@ -468,7 +554,7 @@ class ReaderPageView @JvmOverloads constructor(
         drawAutoBar(canvas, geo, pal, isCurrentPage = true)
 
         // Slim scroll indicator along the right edge of the content area.
-        if (maxS > 0) {
+        if (maxS > 0 && !transActive) {
             val contentTop = geo.contentTop.toFloat()
             val contentH = geo.contentHeight.toFloat()
             val thumbH = (contentH * contentH / (pageCount * slot.toFloat())).coerceAtLeast(24f * density)
@@ -479,6 +565,27 @@ class ReaderPageView @JvmOverloads constructor(
             scrollBarPaint.color = pal.secondary.copy(alpha = 0.38f).toArgb()
             rect.set(left, thumbTop, left + w, thumbTop + thumbH)
             canvas.drawRoundRect(rect, w / 2f, w / 2f, scrollBarPaint)
+        }
+    }
+
+    /** Draws the visible pages of one chapter column shifted vertically by [offsetY] (content coordinates). */
+    private fun drawScrollColumn(
+        canvas: Canvas,
+        pg: PaginatedChapter,
+        geo: PageGeometry,
+        pal: ThemePalette,
+        offsetY: Float,
+        hl: TextHighlight?,
+    ) {
+        if (pg.pages.isEmpty()) return
+        val slot = geo.contentHeight.coerceAtLeast(1)
+        val first = ((-offsetY) / slot).toInt().coerceIn(0, pg.pages.size - 1)
+        val last = ((-offsetY + slot - 1f) / slot).toInt().coerceIn(first, pg.pages.size - 1)
+        for (i in first..last) {
+            val cs = canvas.save()
+            canvas.translate(0f, i * slot + offsetY)
+            drawPageBody(canvas, pg, pg.pages[i], geo, pal, hl)
+            canvas.restoreToCount(cs)
         }
     }
 
@@ -752,6 +859,8 @@ class ReaderPageView @JvmOverloads constructor(
     private fun handleScrollTouch(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // Touching during a chapter transition snaps it to the final position so the reader stays responsive.
+                if (transActive) cancelScrollTransition()
                 scroller.forceFinished(true)
                 if (scrollAnimTargetPage != null) {
                     scrollAnimTargetPage = null
@@ -772,6 +881,8 @@ class ReaderPageView @JvmOverloads constructor(
                 endPullAccum = 0f
                 prevChapterFired = false
                 endAdvanceFired = false
+                scrollGestureAxis = 0
+                horizontalBookmarkFired = false
                 // Only a gesture that starts at the very top may trigger "go to previous chapter"; scrolling back to
                 // the top from the middle of a chapter must never jump away from the reader's current position.
                 downAtTop = scrollY <= 0.5f
@@ -783,10 +894,24 @@ class ReaderPageView @JvmOverloads constructor(
                 velocityTracker?.addMovement(event)
                 if (paginated == null) return true
                 val y = event.y
+                val totalDx = event.x - downX[0]
+                val totalDy = y - downY[0]
+                if (scrollGestureAxis == 0 && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) {
+                    // Decide the gesture axis once: clearly horizontal motion is a bookmark swipe, not a scroll.
+                    scrollGestureAxis = if (abs(totalDx) > abs(totalDy) * 1.25f) 2 else 1
+                }
+                if (scrollGestureAxis == 2) {
+                    lastTouchY = y
+                    if (!horizontalBookmarkFired && totalDx < -BOOKMARK_SWIPE_DP * density) {
+                        horizontalBookmarkFired = true
+                        onBookmarkSwipe?.invoke()
+                    }
+                    return true
+                }
+                if (!dragging && (abs(totalDx) > touchSlop || abs(totalDy) > touchSlop)) dragging = true
+                if (!dragging) return true
                 val dy = lastTouchY - y // > 0 when the finger moves up (revealing later content)
                 lastTouchY = y
-                if (!dragging && (abs(event.x - downX[0]) > touchSlop || abs(y - downY[0]) > touchSlop)) dragging = true
-                if (!dragging) return true
                 if (dy > 0f) {
                     if (scrollY >= maxScroll - 0.5f) {
                         // Already at the end of the chapter: pulling further pages into view advances to the next chapter.
@@ -855,6 +980,7 @@ class ReaderPageView @JvmOverloads constructor(
                 velocityTracker?.recycle()
                 velocityTracker = null
                 dragging = false
+                scrollGestureAxis = 0
                 return true
             }
         }
@@ -895,6 +1021,7 @@ class ReaderPageView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         animator?.cancel()
+        cancelScrollTransition()
         velocityTracker?.recycle()
         velocityTracker = null
         scroller.forceFinished(true)
@@ -904,6 +1031,10 @@ class ReaderPageView @JvmOverloads constructor(
     companion object {
         private const val ANIM_DURATION_MS = 280L
         private const val SCROLL_ANIM_MS = 280
+        /** Duration of the continuous slide when scrolling across a chapter boundary. */
+        private const val CHAPTER_TURN_MS = 320L
+        /** Horizontal travel (dp) to the left before the scroll-mode bookmark gesture fires. */
+        private const val BOOKMARK_SWIPE_DP = 40f
         private const val LOW_BATTERY_COLOR = 0xFFB3261E.toInt()
         /** Finger travel (dp) past the end of a chapter before the next chapter is requested. */
         private const val END_PULL_DP = 56f

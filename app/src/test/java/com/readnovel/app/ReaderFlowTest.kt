@@ -15,6 +15,7 @@ import androidx.compose.ui.test.printToString
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
 import androidx.test.core.app.ApplicationProvider
 import com.readnovel.app.core.model.BlockStyle
@@ -217,6 +218,24 @@ class ReaderFlowTest {
         pumpOnce()
         waitFor(12_000) { runBlocking { app().container.libraryRepository.getProgress(bookId)?.chapterIdx == 0 } }
         assertEquals(0, runBlocking { app().container.libraryRepository.getBookmarksAll().count { it.bookId == bookId } })
+        runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
+    }
+
+    @Test
+    fun scrollModeSwipeLeftMarksBookmark() {
+        openBookReady("scroll")
+        rule.onRoot().performTouchInput { swipeLeft() }
+        pumpOnce()
+        waitFor(8_000) { runBlocking { app().container.libraryRepository.getBookmarksAll().any { it.bookId == bookId } } }
+        val marks = runBlocking { app().container.libraryRepository.getBookmarksAll().filter { it.bookId == bookId } }
+        assertEquals(1, marks.size)
+        assertEquals(0, marks.first().charOffset)
+
+        // Repeating the gesture neither duplicates the bookmark nor scrolls the content.
+        rule.onRoot().performTouchInput { swipeLeft() }
+        repeat(4) { pumpOnce(); Thread.sleep(30) }
+        assertEquals(1, runBlocking { app().container.libraryRepository.getBookmarksAll().count { it.bookId == bookId } })
+        assertEquals(0, runBlocking { app().container.libraryRepository.getProgress(bookId)?.charOffset ?: 0 })
         runBlocking { app().container.settingsRepository.replace(com.readnovel.app.core.model.ReadingSettings()) }
     }
 

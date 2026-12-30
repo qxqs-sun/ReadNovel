@@ -27,7 +27,8 @@ import java.time.Duration
 /**
  * Drives ReaderPageView without Compose: header / battery / auto-turn / cover-animation drawing,
  * paged touch gestures (horizontal swipe, swipe-down bookmark, tap zones) and the continuous
- * scroll mode (drag scrolling, pull-down at chapter top to go to the previous chapter, pull-up chapter end).
+ * scroll mode (drag scrolling, left swipe bookmark, pull-down at chapter top to go to the previous chapter,
+ * pull-up chapter end, animated chapter-to-chapter transitions).
  * Graphics are Robolectric's legacy stubs (no pixels asserted), so this catches crashes and state regressions.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -249,10 +250,19 @@ class ReaderPageViewTest {
         )
         view.draw(canvas)
 
+        // Swiping left marks a bookmark once per gesture; swiping right does nothing.
+        dragHorizontal(view, 650f, 150f)
+        assertEquals(1, bookmarkCount)
+        assertEquals(0, startCount)
+        dragHorizontal(view, 150f, 650f)
+        assertEquals(1, bookmarkCount)
+        assertEquals(0, startCount)
+        assertEquals("horizontal swipe must not scroll the column", 0, reportedPages.size)
+
         // At the top of a chapter, pulling down past ~56 dp requests the previous chapter once; it never marks a bookmark.
         drag(view, 360f, 300f, 560f, steps = 6)
         assertEquals(1, startCount)
-        assertEquals(0, bookmarkCount)
+        assertEquals(1, bookmarkCount)
         view.draw(canvas)
 
         // Scroll down exactly one page height: page 1 is reported and the scrolled content redraws.
@@ -263,13 +273,14 @@ class ReaderPageViewTest {
         assertEquals(listOf(1), reportedPages)
         assertEquals("scrolling exactly one page must not request the next chapter", 0, endCount)
         assertEquals(1, startCount)
+        assertEquals("vertical scrolling must not fire the bookmark gesture", 1, bookmarkCount)
 
         // Dragging back down to the top from the middle of the chapter (and past it) must not jump to the previous
         // chapter: only a gesture that starts at the very top is allowed to.
         drag(view, 360f, 80f, height - 40f, steps = 24, stepMs = 30L)
         view.draw(canvas)
         assertEquals("dragging back to the top from mid-chapter must not trigger the previous chapter", 1, startCount)
-        assertEquals(0, bookmarkCount)
+        assertEquals(1, bookmarkCount)
 
         // Keep dragging up until the end of the chapter; pulling past the end requests the next chapter once.
         repeat(14) {
@@ -278,7 +289,65 @@ class ReaderPageViewTest {
         }
         assertEquals(1, endCount)
         view.draw(canvas)
-        assertEquals("scroll mode never fires the paged bookmark gesture", 0, bookmarkCount)
+        assertEquals("vertical gestures never fire the bookmark gesture", 1, bookmarkCount)
         assertEquals(1, startCount)
+    }
+
+    @Test
+    fun scrollModeChapterTransitionsAnimateAcrossChapterBoundaries() {
+        val palette = Palettes.byId("paper")
+        val geo = PageGeometryFactory.compute(width, height, 2f, 20f, 16f)
+        val style = ReaderStyle()
+        val first = PaginationEngine.paginate(0, longChapter(), File("."), geo, style, 38f)
+        val second = PaginationEngine.paginate(1, longChapter(), File("."), geo, style, 38f)
+        assertTrue(first.pages.size >= 2 && second.pages.size >= 2)
+        val (view, canvas) = newView()
+        var nextRequests = 0
+        var prevRequests = 0
+        view.onNext = { nextRequests++ }
+        view.onPrev = { prevRequests++ }
+
+        fun show(pg: PaginatedChapter, page: Int, chapter: Int, transition: Int) {
+            view.setPage(
+                paginated = pg, pageIndex = page, geometry = geo, style = style, palette = palette,
+                headerTitle = if (chapter == 0) "第一章" else "第二章", clockText = "12:00", percentText = "1%",
+                isBookmarked = false, animate = false, batteryPercent = 80,
+                readingMode = "scroll", pageTurnStyle = "slide", chapterTransition = transition,
+            )
+        }
+
+        // Chapter 1 at its last page, ready to continue into chapter 2.
+        show(first, first.pages.size - 1, 0, 0)
+        view.draw(canvas)
+        assertTrue(view.contentDescription.startsWith("第 ${first.pages.size} 页"))
+
+        // Forward transition: old chapter slides out above while chapter 2 enters from below.
+        show(second, 0, 1, 1)
+        view.draw(canvas)
+        assertTrue("transition must show chapter 2 page 1", view.contentDescription.startsWith("第 1 页"))
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+        view.draw(canvas)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        view.draw(canvas)
+        assertTrue(view.contentDescription.startsWith("第 1 页"))
+
+        // Backward transition: chapter 1 re-enters from above and lands on its last page.
+        show(first, first.pages.size - 1, 0, -1)
+        view.draw(canvas)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+        view.draw(canvas)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        view.draw(canvas)
+        assertTrue(
+            "backward transition must land on chapter 1's last page",
+            view.contentDescription.startsWith("第 ${first.pages.size} 页"),
+        )
+
+        // A non-chapter relayout (same chapter, new PaginatedChapter) skips the transition and goes straight there.
+        val relayout = PaginationEngine.paginate(0, longChapter(), File("."), geo, style, 38f)
+        show(relayout, 0, 0, 0)
+        view.draw(canvas)
+        assertTrue(view.contentDescription.startsWith("第 1 页"))
+        assertEquals(0, nextRequests + prevRequests)
     }
 }
