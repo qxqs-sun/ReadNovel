@@ -227,127 +227,112 @@ class ReaderPageViewTest {
     }
 
     @Test
-    fun scrollModeManualChapterPanelsAndSwipeLeftBookmark() {
+    fun scrollModeFlowsSeamlesslyAcrossChaptersAndMarksBookmarks() {
         val palette = Palettes.byId("paper")
         val geo = PageGeometryFactory.compute(width, height, 2f, 20f, 16f)
         val style = ReaderStyle()
-        val layout = PaginationEngine.paginate(0, longChapter(), File("."), geo, style, 38f)
-        val pages = layout.pages.size
-        assertTrue("expected multiple pages, got $pages", pages >= 2)
+        val a = PaginationEngine.paginate(0, longChapter(), File("."), geo, style, 38f)
+        val b = PaginationEngine.paginate(1, longChapter(), File("."), geo, style, 38f)
+        val pagesA = a.pages.size
+        val pagesB = b.pages.size
+        assertTrue("expected multiple pages", pagesA >= 2 && pagesB >= 2)
         val slot = geo.contentHeight
-        val panelH = (84f * geo.density).roundToInt()
+        val window = listOf(ScrollChapterRef(0, a, "第一章"), ScrollChapterRef(1, b, "第二章"))
         val (view, canvas) = newView()
-        var startCount = 0
-        var endCount = 0
+        val locations = ArrayList<Pair<Int, Int>>()
         var bookmarkCount = 0
-        val reportedPages = ArrayList<Int>()
-        view.onScrollPage = { reportedPages.add(it) }
-        view.onScrollStart = { startCount++ }
-        view.onScrollEnd = { endCount++ }
+        view.onScrollLocation = { ch, pg -> locations.add(ch to pg) }
         view.onBookmarkSwipe = { bookmarkCount++ }
-        // Middle chapter: both the leading "上一章" panel and trailing "下一章" panel exist.
         view.setPage(
-            paginated = layout, pageIndex = 0, geometry = geo, style = style, palette = palette,
-            headerTitle = "第二章", clockText = "12:00", percentText = "1%", isBookmarked = false,
+            paginated = a, pageIndex = 0, geometry = geo, style = style, palette = palette,
+            headerTitle = "第一章", clockText = "12:00", percentText = "1%", isBookmarked = false,
             animate = false, batteryPercent = 80, readingMode = "scroll", pageTurnStyle = "slide",
-            hasPrevChapter = true, hasNextChapter = true,
+            scrollChapters = window, scrollJumpToken = 1L, chapterIdx = 0, totalChapters = 2,
         )
         view.draw(canvas)
+        assertEquals((pagesA + pagesB) * slot - slot, view.maxScrollForTesting())
+        assertEquals(2, view.windowChapterCountForTesting())
 
-        // Swiping left marks a bookmark once per gesture; swiping right does nothing.
+        // Swiping left marks a bookmark once per gesture; vertical scrolling never fires it.
         dragHorizontal(view, 650f, 150f)
         assertEquals(1, bookmarkCount)
         dragHorizontal(view, 150f, 650f)
         assertEquals(1, bookmarkCount)
-        assertEquals("horizontal swipes never switch chapters", 0, startCount + endCount)
 
-        // Pulling down at the top only reveals the "上一章" panel; it never switches chapters or adds bookmarks.
-        drag(view, 360f, 300f, 620f, steps = 6)
+        // A slow drag stops exactly where the finger left it (no snapping to a page top).
+        drag(view, 360f, 900f, 700f, steps = 8, stepMs = 200L)
+        assertEquals(200f, view.scrollYForTesting(), 0.5f)
+        assertTrue("still on the first page, no location change yet", locations.isEmpty())
         view.draw(canvas)
-        assertEquals(0, startCount)
-        assertEquals(0, endCount)
-        assertEquals(1, bookmarkCount)
 
-        // Tapping the revealed "上一章" button triggers the manual previous-chapter request.
-        val centerX = geo.contentLeft + geo.contentWidth / 2f
-        val topButtonY = geo.contentTop + panelH / 2f
-        tap(view, centerX, topButtonY)
-        assertEquals(1, startCount)
-        assertEquals(0, endCount)
-
-        // Scroll all the way to the bottom: the "下一章" panel is revealed, but nothing fires by itself.
-        repeat(40) {
-            drag(view, 360f, height - 40f, 40f, steps = 12, stepMs = 40L)
+        // Keep dragging slowly while staying well below the chapter boundary.
+        val boundary = pagesA * slot.toFloat()
+        while (view.scrollYForTesting() < boundary - 800f) {
+            val before = view.scrollYForTesting()
+            drag(view, 360f, 1100f, 300f, steps = 8, stepMs = 200L)
+            view.draw(canvas)
+            assertTrue("drag should advance the stream", view.scrollYForTesting() > before)
         }
+        // Cross the boundary by 120 px in one slow drag: position is preserved pixel-for-pixel and the location
+        // naturally rolls over into chapter 2 page 1 without any jump or chapter button.
+        val distance = boundary + 120f - view.scrollYForTesting()
+        drag(view, 360f, 1200f, 1200f - distance, steps = 8, stepMs = 200L)
         view.draw(canvas)
-        assertEquals("reaching the end of a chapter must not request the next chapter", 0, endCount)
-        assertEquals(1, startCount)
-        assertEquals("vertical gestures never fire the bookmark gesture", 1, bookmarkCount)
-        assertTrue("scrolling should report page changes", reportedPages.isNotEmpty())
-
-        // Tapping the "下一章" button is what finally requests the next chapter.
-        val bottomButtonY = geo.contentTop + slot - panelH / 2f
-        tap(view, centerX, bottomButtonY)
-        assertEquals(1, endCount)
-        assertEquals(1, startCount)
+        assertEquals(boundary + 120f, view.scrollYForTesting(), 0.5f)
+        assertEquals(1, locations.last().first)
+        assertEquals(0, locations.last().second)
+        assertEquals(1, bookmarkCount)
     }
 
     @Test
-    fun scrollModeChapterTransitionsAnimateAcrossChapterBoundaries() {
+    fun scrollWindowGrowsWithoutMovingTheVisiblePosition() {
         val palette = Palettes.byId("paper")
         val geo = PageGeometryFactory.compute(width, height, 2f, 20f, 16f)
         val style = ReaderStyle()
-        val first = PaginationEngine.paginate(0, longChapter(), File("."), geo, style, 38f)
-        val second = PaginationEngine.paginate(1, longChapter(), File("."), geo, style, 38f)
-        assertTrue(first.pages.size >= 2 && second.pages.size >= 2)
+        val a = PaginationEngine.paginate(0, longChapter(), File("."), geo, style, 38f)
+        val b = PaginationEngine.paginate(1, longChapter(), File("."), geo, style, 38f)
+        val slot = geo.contentHeight
+        val batchesA = a.pages.size
         val (view, canvas) = newView()
-        var nextRequests = 0
-        var prevRequests = 0
-        view.onNext = { nextRequests++ }
-        view.onPrev = { prevRequests++ }
-
-        fun show(pg: PaginatedChapter, page: Int, chapter: Int, transition: Int) {
+        val locations = ArrayList<Pair<Int, Int>>()
+        view.onScrollLocation = { ch, pg -> locations.add(ch to pg) }
+        var jumpToken = 1L
+        var chapters = listOf(ScrollChapterRef(1, b, "第二章"))
+        fun show(activeChapter: Int, activePage: Int) {
             view.setPage(
-                paginated = pg, pageIndex = page, geometry = geo, style = style, palette = palette,
-                headerTitle = if (chapter == 0) "第一章" else "第二章", clockText = "12:00", percentText = "1%",
-                isBookmarked = false, animate = false, batteryPercent = 80,
-                readingMode = "scroll", pageTurnStyle = "slide", chapterTransition = transition,
-                hasPrevChapter = chapter > 0, hasNextChapter = chapter == 0,
+                paginated = if (activeChapter == 1) b else a, pageIndex = activePage, geometry = geo, style = style,
+                palette = palette, headerTitle = if (activeChapter == 1) "第二章" else "第一章",
+                clockText = "12:00", percentText = "1%", isBookmarked = false, animate = false,
+                batteryPercent = 80, readingMode = "scroll", pageTurnStyle = "slide",
+                scrollChapters = chapters, scrollJumpToken = jumpToken, chapterIdx = activeChapter,
+                totalChapters = 2,
             )
         }
 
-        // Chapter 1 at its last page, ready to continue into chapter 2.
-        show(first, first.pages.size - 1, 0, 0)
+        // Initially only chapter 2 is loaded; the reader drags 300 px into it.
+        show(1, 0)
         view.draw(canvas)
-        assertTrue(view.contentDescription.startsWith("第 ${first.pages.size} 页"))
+        drag(view, 360f, 900f, 600f, steps = 8, stepMs = 200L)
+        assertEquals(300f, view.scrollYForTesting(), 0.5f)
+        // Still on chapter 2 page 1, which ViewModel already knows: no redundant callback.
+        assertTrue(locations.isEmpty())
 
-        // Forward transition: old chapter slides out above while chapter 2 enters from below.
-        show(second, 0, 1, 1)
+        // Once chapter 1 finishes preloading it is prepended above: the window grows, the visible content stays put.
+        chapters = listOf(ScrollChapterRef(0, a, "第一章"), ScrollChapterRef(1, b, "第二章"))
+        show(1, 0)
         view.draw(canvas)
-        assertTrue("transition must show chapter 2 page 1", view.contentDescription.startsWith("第 1 页"))
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
-        view.draw(canvas)
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
-        view.draw(canvas)
-        assertTrue(view.contentDescription.startsWith("第 1 页"))
+        assertEquals(batchesA * slot + 300f, view.scrollYForTesting(), 0.5f)
+        assertTrue("prepending a chapter must not report a position change", locations.isEmpty())
 
-        // Backward transition: chapter 1 re-enters from above and lands on its last page.
-        show(first, first.pages.size - 1, 0, -1)
+        // Dragging down (scrollY decreasing) from there seamlessly enters chapter 1's last page.
+        drag(view, 360f, 500f, 1100f, steps = 8, stepMs = 200L)
         view.draw(canvas)
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
-        view.draw(canvas)
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
-        view.draw(canvas)
-        assertTrue(
-            "backward transition must land on chapter 1's last page",
-            view.contentDescription.startsWith("第 ${first.pages.size} 页"),
-        )
+        assertEquals(batchesA * slot - 300f, view.scrollYForTesting(), 0.5f)
+        assertEquals(0, locations.last().first)
 
-        // A non-chapter relayout (same chapter, new PaginatedChapter) skips the transition and goes straight there.
-        val relayout = PaginationEngine.paginate(0, longChapter(), File("."), geo, style, 38f)
-        show(relayout, 0, 0, 0)
-        view.draw(canvas)
-        assertTrue(view.contentDescription.startsWith("第 1 页"))
-        assertEquals(0, nextRequests + prevRequests)
+        // An explicit jump token resets the anchor to the requested chapter / page (TOC / search / slider).
+        jumpToken = 2L
+        show(0, 0)
+        assertEquals(0f, view.scrollYForTesting(), 0.5f)
     }
 }

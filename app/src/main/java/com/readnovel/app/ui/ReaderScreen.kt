@@ -329,9 +329,7 @@ fun ReaderScreen(
                                 v.onPrev = { vm.onPrev() }
                                 v.onNext = { vm.onNext() }
                                 v.onCenterTap = { menuVisible = !menuVisible }
-                                v.onScrollPage = { page -> vm.onScrolledToPage(page) }
-                                v.onScrollEnd = { vm.onNext() }
-                                v.onScrollStart = { vm.onScrollReachStart() }
+                                v.onScrollLocation = { chapter, page -> vm.onScrollLocation(chapter, page) }
                                 v.onBookmarkSwipe = { vm.markBookmarkFromGesture() }
                                 v.onAutoScrollEnd = { vm.onAutoScrollReachedEnd() }
                                 val pg = state.paginated
@@ -363,9 +361,10 @@ fun ReaderScreen(
                                         batteryCharging = battery.charging,
                                         readingMode = state.settings.readingMode,
                                         pageTurnStyle = state.settings.pageTurnStyle,
-                                        chapterTransition = state.chapterTransition,
-                                        hasPrevChapter = state.chapterIdx > 0,
-                                        hasNextChapter = state.chapterIdx < state.chapters.lastIndex,
+                                        scrollChapters = state.scrollChapters,
+                                        scrollJumpToken = state.scrollJumpToken,
+                                        chapterIdx = state.chapterIdx,
+                                        totalChapters = state.chapters.size,
                                     )
                                 }
                             },
@@ -574,7 +573,7 @@ private fun ReaderMenuOverlay(
                     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         val scrollReading = state.settings.readingMode == "scroll"
                         Text(
-                            if (scrollReading) "上下滚动 · 左滑书签 · 章末点“下一章”"
+                            if (scrollReading) "连续滚动 · 跨章不停 · 左滑书签"
                             else "点击/左右滑动翻页 · 下滑加书签",
                             color = palette.secondary.copy(alpha = 0.75f),
                             fontSize = 11.sp,
@@ -815,9 +814,9 @@ private fun TypographySheetContent(
             onCommit = { v -> onUpdate { it.copy(autoTurnIntervalSec = v.roundToInt().toFloat()) } },
         )
         Text(
-            "上下滚动：连续拖动、松手带惯性；章节切换以手动为准——滚到章末出现“下一章”按钮、滚到章首出现“上一章”按钮，点击后才换章（滚动与惯性不会自动跳章）；向左滑动给当前页加书签，也可以点屏幕右侧 / 左侧区域滚一屏。" +
+            "上下滚动：上下拖动、松手带惯性，滑到哪就停在哪；章节之间无缝衔接，滚到章末继续上滑就是下一章的开头，没有章节按钮、也不会自动跳页；向左滑动给当前页加书签；点屏幕右侧 / 左侧区域滚一屏。" +
                 "左右翻页：点击/左右滑动翻页，下滑可加书签；“旧页滑出”为当前页沿阅读方向滑走，“新页覆盖”为下一页从右侧覆上来。" +
-                "自动翻页：滚动模式下是连续自动向下滚动（每 N 秒滚一屏的速度，到本章末尾自动暂停，不会自动跳章）；翻页模式下每 N 秒翻一页；点击屏幕中央可暂停。",
+                "自动翻页：滚动模式下是连续自动向下滚动（每 N 秒滚一屏的速度，跨章连续，到全书末尾自动停止）；翻页模式下每 N 秒翻一页；点击屏幕中央可暂停。",
             style = MaterialTheme.typography.bodyMedium,
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

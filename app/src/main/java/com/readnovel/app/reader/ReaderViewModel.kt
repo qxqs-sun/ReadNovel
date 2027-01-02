@@ -37,6 +37,13 @@ data class TextHighlight(
     val end: Int,
 )
 
+/** One chapter loaded into the continuous scroll window around the visible chapter. */
+data class ScrollChapterRef(
+    val chapterIdx: Int,
+    val paginated: PaginatedChapter,
+    val title: String,
+)
+
 data class ReaderUiState(
     val loading: Boolean = true,
     val book: BookEntity? = null,
@@ -53,8 +60,10 @@ data class ReaderUiState(
     val message: String? = null,
     val highlight: TextHighlight? = null,
     val autoTurn: Boolean = false,
-    /** Scroll mode chapter-to-chapter transition: +1 forward (next chapter), -1 backward (previous), 0 none. */
-    val chapterTransition: Int = 0,
+    /** Scroll mode: contiguous loaded chapters (previous, current, next) used for seamless cross-chapter scrolling. */
+    val scrollChapters: List<ScrollChapterRef> = emptyList(),
+    /** Bumped whenever scroll mode must reposition to (chapterIdx, pageIdx) instead of keeping the current offset. */
+    val scrollJumpToken: Long = 0L,
 )
 
 /** Countdown shown while automatic page turning is active. Updated on its own flow to avoid recomposing the reader. */
@@ -103,10 +112,16 @@ class ReaderViewModel(
     private var pendingChapter = 0
     private var pendingOffset = 0
     private var pendingHighlight: TextHighlight? = null
-    private var pendingAnimateChapter = false
     private var generation = 0
     private var layoutJob: Job? = null
     private var currentIr: ChapterIr? = null
+
+    // Seamless scroll window: current chapter plus preloaded neighbours, kept contiguous and trimmed to centre ± 1.
+    private val scrollCache = LinkedHashMap<Int, PaginatedChapter>()
+    private val scrollIrCache = HashMap<Int, ChapterIr>()
+    private val scrollLoading = HashMap<Int, Int>() // chapterIdx -> scrollGen that started the load
+    private var scrollGen = 0
+    private var windowCenter = 0
     private var pendingProgress: ProgressEntity? = null
     private var saveJob: Job? = null
 
@@ -171,11 +186,13 @@ class ReaderViewModel(
         val targetChapter = if (hadPages) oldState.chapterIdx else pendingChapter
         val targetOffset = if (hadPages) currentPageStartOffset(oldState) else pendingOffset
         // Drop the old layout immediately: its StaticLayouts were measured with the previous font metrics/colours.
+        resetScrollWindow()
         _state.update {
             it.copy(
                 settings = newSettings,
                 palette = Palettes.byId(newSettings.themeId),
                 paginated = null,
+                scrollChapters = emptyList(),
                 layoutError = null,
             )
         }
@@ -196,7 +213,8 @@ class ReaderViewModel(
         if (!initialized) return
         if (hadViewport && hadPages) {
             // Page geometry changed; clear the stale layout until the re-layout completes.
-            _state.update { it.copy(paginated = null) }
+            resetScrollWindow()
+            _state.update { it.copy(paginated = null, scrollChapters = emptyList()) }
         }
         requestLayoutAt(targetChapter, targetOffset)
     }
@@ -212,11 +230,17 @@ class ReaderViewModel(
         requestLayoutAt(pendingChapter, pendingOffset)
     }
 
+    private fun resetScrollWindow() {
+        scrollGen++
+        scrollCache.clear()
+        scrollIrCache.clear()
+        scrollLoading.clear()
+    }
+
     private fun requestLayoutAt(
         chapterIdx: Int,
         offset: Int,
         highlight: TextHighlight? = null,
-        animateChapter: Boolean = false,
     ) {
         val s = _state.value
         if (s.chapters.isEmpty()) return
@@ -224,19 +248,16 @@ class ReaderViewModel(
         pendingChapter = ch
         pendingOffset = offset.coerceAtLeast(0)
         pendingHighlight = highlight
-        pendingAnimateChapter = animateChapter
         if (viewportW <= 0 || viewportH <= 0) return
         val gen = ++generation
         layoutJob?.cancel()
         layoutPending = true
-        val animate = pendingAnimateChapter
-        pendingAnimateChapter = false
         layoutJob = viewModelScope.launch {
-            performLayout(gen, ch, pendingOffset, animate)
+            performLayout(gen, ch, pendingOffset)
         }
     }
 
-    private suspend fun performLayout(gen: Int, chapterIdx: Int, targetOffset: Int, animateChapter: Boolean = false) {
+    private suspend fun performLayout(gen: Int, chapterIdx: Int, targetOffset: Int) {
         val snapshot = _state.value
         val meta = snapshot.chapters.getOrNull(chapterIdx) ?: return
         val settings = snapshot.settings
@@ -267,23 +288,38 @@ class ReaderViewModel(
             pendingHighlight = null
             currentIr = ir
             layoutPending = false
-            // Only adjacent-chapter navigation (scroll end / start, paged prev-next crossing a chapter) animates.
-            // Jumping from the TOC / search / slider and re-layouts keep the immediate switch.
-            val previousChapter = snapshot.chapterIdx
-            val transition = if (animateChapter && snapshot.paginated != null && previousChapter != chapterIdx) {
-                if (chapterIdx > previousChapter) 1 else -1
-            } else 0
-            _state.update {
-                it.copy(
-                    chapterIdx = chapterIdx,
-                    paginated = paginated,
-                    pageIdx = pageIdx,
-                    layoutError = null,
-                    highlight = appliedHighlight,
-                    chapterTransition = transition,
-                )
+            if (settings.readingMode == "scroll") {
+                // Start a fresh seamless scroll window centred on the target chapter; neighbours preload next.
+                resetScrollWindow()
+                scrollCache[chapterIdx] = paginated
+                scrollIrCache[chapterIdx] = ir
+                windowCenter = chapterIdx
+                _state.update {
+                    it.copy(
+                        chapterIdx = chapterIdx,
+                        paginated = paginated,
+                        pageIdx = pageIdx,
+                        layoutError = null,
+                        highlight = appliedHighlight,
+                        scrollChapters = buildScrollWindow(chapterIdx),
+                        scrollJumpToken = it.scrollJumpToken + 1L,
+                    )
+                }
+                afterPageChanged()
+                preloadScrollNeighbors(chapterIdx)
+            } else {
+                _state.update {
+                    it.copy(
+                        chapterIdx = chapterIdx,
+                        paginated = paginated,
+                        pageIdx = pageIdx,
+                        layoutError = null,
+                        highlight = appliedHighlight,
+                        scrollChapters = emptyList(),
+                    )
+                }
+                afterPageChanged()
             }
-            afterPageChanged()
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -296,6 +332,87 @@ class ReaderViewModel(
 
     private fun buildStyle(settings: ReadingSettings, palette: ThemePalette, densityValue: Float): ReaderStyle =
         buildReaderStyle(settings, palette, resources, fontManager)
+
+    // ----- seamless scroll window -----
+
+    private fun buildScrollWindow(center: Int): List<ScrollChapterRef> {
+        if (!scrollCache.containsKey(center)) return emptyList()
+        var lo = center
+        while (scrollCache.containsKey(lo - 1)) lo--
+        var hi = center
+        while (scrollCache.containsKey(hi + 1)) hi++
+        val chapters = _state.value.chapters
+        val out = ArrayList<ScrollChapterRef>(hi - lo + 1)
+        for (i in lo..hi) {
+            val pg = scrollCache[i] ?: continue
+            out.add(ScrollChapterRef(i, pg, chapters.getOrNull(i)?.title.orEmpty()))
+        }
+        return out
+    }
+
+    private fun trimScrollCache() {
+        val keep = (windowCenter - 1)..(windowCenter + 1)
+        val drop = scrollCache.keys.filter { it !in keep }
+        for (k in drop) {
+            scrollCache.remove(k)
+            scrollIrCache.remove(k)
+        }
+    }
+
+    private fun publishScrollWindow() {
+        if (_state.value.settings.readingMode != "scroll") return
+        val window = buildScrollWindow(windowCenter)
+        if (window != _state.value.scrollChapters) {
+            _state.update { it.copy(scrollChapters = window) }
+        }
+    }
+
+    private fun preloadScrollNeighbors(center: Int) {
+        val snapshot = _state.value
+        if (snapshot.settings.readingMode != "scroll" || snapshot.paginated == null) return
+        val chapters = snapshot.chapters
+        val gen = scrollGen
+        for (idx in intArrayOf(center - 1, center + 1)) {
+            if (idx !in chapters.indices) continue
+            if (scrollCache.containsKey(idx)) continue
+            if (scrollLoading[idx] == gen) continue
+            scrollLoading[idx] = gen
+            val settings = snapshot.settings
+            val palette = Palettes.byId(settings.themeId)
+            viewModelScope.launch {
+                try {
+                    val ir = repo.loadChapter(bookId, idx)
+                    val geometry = PageGeometryFactory.compute(
+                        viewportW, viewportH, density, settings.marginHorizontalDp, settings.marginVerticalDp,
+                    )
+                    val style = buildStyle(settings, palette, density)
+                    val pg = withContext(Dispatchers.Default) {
+                        PaginationEngine.paginate(
+                            chapterIdx = idx,
+                            chapter = ir,
+                            assetsDir = repo.assetsDir(bookId),
+                            geometry = geometry,
+                            style = style,
+                            defaultIndentPx = settings.firstLineIndentEm * style.fontSizePx,
+                        )
+                    }
+                    if (gen != scrollGen) return@launch
+                    val cur = _state.value
+                    if (cur.settings != settings || cur.settings.readingMode != "scroll") return@launch
+                    scrollCache[idx] = pg
+                    scrollIrCache[idx] = ir
+                    trimScrollCache()
+                    publishScrollWindow()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    // A failed neighbour preload is non-fatal: scrolling simply stops at the loaded edge.
+                } finally {
+                    if (scrollLoading[idx] == gen) scrollLoading.remove(idx)
+                }
+            }
+        }
+    }
 
     private fun afterPageChanged() {
         pageSerial++
@@ -360,7 +477,7 @@ class ReaderViewModel(
             afterPageChanged()
             true
         } else if (s.chapterIdx + 1 < s.chapters.size) {
-            requestLayoutAt(s.chapterIdx + 1, 0, animateChapter = true)
+            requestLayoutAt(s.chapterIdx + 1, 0)
             true
         } else {
             stopAutoTurn()
@@ -380,7 +497,7 @@ class ReaderViewModel(
             _state.update { it.copy(pageIdx = (it.pageIdx - 1).coerceAtLeast(0), layoutError = null, highlight = null) }
             afterPageChanged()
         } else if (s.chapterIdx > 0) {
-            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE, animateChapter = true)
+            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE)
         } else {
             _state.update { it.copy(message = "已经是第一页") }
         }
@@ -394,9 +511,17 @@ class ReaderViewModel(
         val s = _state.value
         val pg = s.paginated
         val hl = if (highlightLength > 0) TextHighlight(chapterIdx, offset.coerceAtLeast(0), offset.coerceAtLeast(0) + highlightLength) else null
-        if (pg != null && s.chapterIdx == chapterIdx && s.chapters.getOrNull(chapterIdx) != null) {
+        if (pg != null && s.chapterIdx == chapterIdx && s.chapters.getOrNull(chapterIdx) != null &&
+            (!s.settings.readingMode.equals("scroll", true) || (scrollCache[chapterIdx] === pg && scrollCache.containsKey(chapterIdx)))
+        ) {
             val pageIdx = findPageForOffset(pg, offset.coerceAtLeast(0))
-            _state.update { it.copy(pageIdx = pageIdx, highlight = hl) }
+            _state.update {
+                it.copy(
+                    pageIdx = pageIdx,
+                    highlight = hl,
+                    scrollJumpToken = if (it.settings.readingMode == "scroll") it.scrollJumpToken + 1L else it.scrollJumpToken,
+                )
+            }
             afterPageChanged()
         } else {
             requestLayoutAt(chapterIdx, offset, highlight = hl)
@@ -475,25 +600,32 @@ class ReaderViewModel(
     }
 
     /**
-     * Continuous-scroll mode: the user tapped the inline "上一章" button at the top of the chapter.
-     * Chapter changes in scroll mode are always manual and never triggered by reaching the boundary.
+     * Seamless scroll mode: the page at the top of the viewport changed to [chapterIdx] / [pageIdx].
+     * Keeps the loaded scroll window contiguous around the new chapter and updates progress.
      */
-    fun onScrollReachStart() {
+    fun onScrollLocation(chapterIdx: Int, pageIdx: Int) {
         val s = _state.value
-        if (s.paginated == null) return
-        if (s.chapterIdx > 0) {
-            requestLayoutAt(s.chapterIdx - 1, Int.MAX_VALUE, animateChapter = true)
-        } else {
-            _state.update { it.copy(message = "已经是第一章") }
+        if (s.settings.readingMode != "scroll") return
+        val pg = scrollCache[chapterIdx] ?: return
+        if (s.chapterIdx == chapterIdx && s.pageIdx == pageIdx) return
+        val chapterChanged = s.chapterIdx != chapterIdx
+        if (pageIdx !in 0 until pg.pages.size) return
+        _state.update {
+            it.copy(
+                chapterIdx = chapterIdx,
+                paginated = if (chapterChanged) pg else it.paginated,
+                pageIdx = pageIdx,
+                layoutError = null,
+                highlight = if (chapterChanged) null else it.highlight,
+            )
         }
-    }
-
-    /** Continuous-scroll mode: the page at the top of the viewport changed while the user scrolled. */
-    fun onScrolledToPage(page: Int) {
-        val s = _state.value
-        val pg = s.paginated ?: return
-        if (page !in pg.pages.indices || page == s.pageIdx) return
-        _state.update { it.copy(pageIdx = page, highlight = null) }
+        if (chapterChanged) {
+            currentIr = scrollIrCache[chapterIdx] ?: currentIr
+            windowCenter = chapterIdx
+            trimScrollCache()
+            publishScrollWindow()
+            preloadScrollNeighbors(chapterIdx)
+        }
         afterPageChanged()
     }
 
@@ -609,16 +741,13 @@ class ReaderViewModel(
         _autoTurnUi.value = AutoTurnUi()
     }
 
-    /** Scroll mode: the continuous auto scroll reached the end of the chapter (it never jumps chapters by itself). */
+    /** Scroll mode: the continuous auto scroll reached the end of the whole book. */
     fun onAutoScrollReachedEnd() {
         val s = _state.value
         if (!s.autoTurn) return
         stopAutoTurn()
         flushProgress()
-        val hasNext = s.chapterIdx + 1 < s.chapters.size
-        _state.update {
-            it.copy(message = if (hasNext) "已到本章末尾，点“下一章”继续" else "已读到全书末尾")
-        }
+        _state.update { it.copy(message = "已读到全书末尾") }
     }
 
     fun pageTextForAccessibility(s: ReaderUiState = _state.value): String {

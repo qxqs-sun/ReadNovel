@@ -2,6 +2,20 @@
 
 All notable changes to ReadNovel are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.4] - 2027-01-02
+
+Replaces the chapter buttons from 1.2.3 with real seamless cross-chapter scrolling: the reader stops exactly where the finger / inertia leaves it.
+
+### Changed
+
+- **Seamless continuous stream (scroll mode)**: the reader loads the current chapter together with its previous / next neighbours (preloaded asynchronously and trimmed to centre ± 1). All loaded chapters are stacked into one tall scroll surface with no gaps and no chapter buttons. Scrolling past the last page of a chapter continues straight into the next chapter's first page; pulling down past the top scrolls straight into the previous chapter's last page. Position never snaps to a page or chapter boundary — a slow drag stops pixel-for-pixel where it was released, and inertia decelerates naturally.
+- **Window growth keeps the visual position**: when a neighbouring chapter finishes preloading (above or below), the scroll offset is shifted by the prepended height so the visible text does not move. Explicit jumps (TOC / search / slider / re-layout) still reposition to the requested chapter + page.
+- **Inline “上一章 / 下一章” panels removed**: chapter changes are no longer gated behind buttons.
+- **Fling / tap glide frame driver**: ReaderPageView now advances its `OverScroller` with its own `postOnAnimation` frame loop instead of relying on a parent ViewGroup to call `computeScroll()`, so inertia and tap-to-glide work reliably inside Compose's AndroidView. Recomposition (clock, battery, page callback) no longer cancels a running fling.
+- **Auto scroll stays continuous across chapters**: the frame-driven auto scroll now flows through chapter boundaries without stopping or jumping, and only stops at the end of the whole book (“已读到全书末尾”). Progress, header/footer and bookmarks follow the top-of-viewport location as it moves between chapters.
+- Paged mode and the paged cover animation are unchanged.
+- Tests: 33 total. Scroll tests were rewritten around the continuous stream: pixel-exact stop with a slow drag, seamless page / chapter crossing, window prepend preserving position, pull-down returning into the previous chapter, and auto scroll running to the end of the book.
+
 ## [1.2.3] - 2026-12-30
 
 Makes chapter changes in scroll mode strictly manual and turns scroll-mode auto-turn into a continuous downward auto scroll.
@@ -140,6 +154,7 @@ First public release: a pure, offline, local-first reader for Android 8.0+ (prim
 [1.2.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.1
 [1.2.2]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.2
 [1.2.3]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.3
+[1.2.4]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.2.4
 [1.1.1]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.1
 [1.1.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.1.0
 [1.0.0]: https://github.com/qxqs-sun/ReadNovel/releases/tag/v1.0.0
